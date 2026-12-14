@@ -1,0 +1,22 @@
+// Used only with -I; build a self-instrumenting fixture in its own output directory and UID.
+gradle.beforeProject { p ->
+    if (p.path == ':app') p.plugins.withId('com.android.application') {
+        def fixture = p.rootProject.file("tools/shiguangcheck/android")
+        def buildLabel = System.getenv("SYNC_PROBE_BUILD") ?: "sync-probe"
+        p.layout.buildDirectory.set(p.rootProject.layout.buildDirectory.dir(buildLabel + "/android"))
+        def fixtureAssets = p.rootProject.layout.buildDirectory.dir(buildLabel + "/assets")
+        def copyAssets = p.tasks.register("copyProbeSchoolAssets", Sync) {
+            from(p.file("src/main/assets")) { include "shiguang/**" }
+            into(fixtureAssets)
+        }
+        p.tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(copyAssets) }
+        p.androidComponents.finalizeDsl { dsl ->
+            dsl.defaultConfig.applicationId = "io.github.yuangug.coursealarm.synccheck.dev"
+            dsl.buildTypes.getByName("debug").manifestPlaceholders.autoSyncExported = "false"
+            dsl.sourceSets.main.manifest.srcFile(new File(fixture, "AndroidManifest.xml"))
+            dsl.sourceSets.debug.java.srcDir(new File(fixture, "java"))
+            dsl.sourceSets.main.resources.setSrcDirs([])
+            dsl.sourceSets.main.assets.setSrcDirs([fixtureAssets.get().asFile])
+        }
+    }
+}

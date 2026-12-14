@@ -381,18 +381,14 @@ final class MainTabHook {
                 .intercept(chain -> {
                     Object r = chain.proceed();
                     Object self = chain.getThisObject();
-                    if (self instanceof Activity) {
-                        Activity a = (Activity)self;
-                        if (TableEntryRoute.consume(a, a.getIntent())) return r;
-                        HostTablePage.prepare(a);
-                    }
+                    if (self instanceof Activity a && TableEntryRoute.consume(a, a.getIntent())) return r;
                     if (self instanceof Activity && inKeepWindow()) {
                         Activity a = (Activity) self;
                         openCoursePage(a);
                         Logx.i(T, "main resume(保护窗): 课表页已重新挂回");
                         return r;
                     }
-                    if (self instanceof Activity && HostTablePage.showing()) {
+                    if (self instanceof Activity && HostTablePage.activity() == self && HostTablePage.showing()) {
                         Activity a = (Activity) self;
                         openCoursePage(a);
                         Logx.i(T, "main resume: 课表页仍在，底栏/标题已重钉");
@@ -405,6 +401,21 @@ final class MainTabHook {
     private static void hookMainLifecycle(XposedModule module, ClassLoader host) {
         Class<?> main = Ref.cls(host, TableEntryRoute.MAIN);
         if (main == null) return;
+        Method touch = Ref.methodOf(main, "dispatchTouchEvent", android.view.MotionEvent.class);
+        if (touch != null) module.hook(touch).setId("course_more_hold")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    if (BarMode.active && chain.getThisObject() == HostTablePage.activity()) {
+                        android.view.MotionEvent event = (android.view.MotionEvent)chain.getArg(0);
+                        if (HostTablePage.cancelMoreClick(event)) {
+                            // End the host's own pressed/ripple state without invoking its menu listener.
+                            android.view.MotionEvent cancel = android.view.MotionEvent.obtain(event);
+                            cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+                            try { chain.proceed(new Object[]{cancel}); } finally { cancel.recycle(); }
+                            return true;
+                        }
+                    }
+                    return chain.proceed();
+                });
         Method save = Ref.methodOf(main, "onSaveInstanceState", android.os.Bundle.class);
         if (save != null) module.hook(save).setId("main_course_save")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {

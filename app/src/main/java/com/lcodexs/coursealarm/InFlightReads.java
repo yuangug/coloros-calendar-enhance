@@ -7,6 +7,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
@@ -36,6 +37,12 @@ final class InFlightReads<K, V> {
     InFlightReads(Executor reader, Executor canceller) { this.reader = reader; this.canceller = canceller; }
 
     V read(K key, Callable<V> query, Runnable cancelQuery, BooleanSupplier callerCancelled) throws Exception {
+        return read(key, query, cancelQuery, callerCancelled, 24_000L);
+    }
+
+    V read(K key, Callable<V> query, Runnable cancelQuery, BooleanSupplier callerCancelled,
+           long timeoutMs) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         if (callerCancelled.getAsBoolean()) throw new CancellationException();
         Flight flight;
         synchronized (lock) {
@@ -51,8 +58,10 @@ final class InFlightReads<K, V> {
         try {
             for (;;) {
                 if (callerCancelled.getAsBoolean()) throw new CancellationException();
+                long left = deadline - System.nanoTime();
+                if (left <= 0) throw new TimeoutException("日历存储响应超时");
                 try {
-                    V value = flight.task.get(100, TimeUnit.MILLISECONDS);
+                    V value = flight.task.get(Math.min(left, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS);
                     if (callerCancelled.getAsBoolean()) throw new CancellationException();
                     return value;
                 } catch (TimeoutException waiting) {
@@ -70,10 +79,13 @@ final class InFlightReads<K, V> {
                 cancel = --flight.waiters == 0 && !flight.task.isDone();
                 if (cancel && pending.get(key) == flight) pending.remove(key);
             }
-            if (cancel) {
-                flight.task.cancel(false);
-                // A remote CancellationSignal.cancel() may block in Binder; never block the waiter.
-                canceller.execute(flight.cancel);
+            if (cancel && flight.task.cancel(false)) {
+                // A queued task never reached the provider. Drop it without queuing a remote
+                // cancellation behind one that might itself be blocked.
+                if (!(reader instanceof ThreadPoolExecutor pool && pool.remove(flight.task))) {
+                    // A remote CancellationSignal.cancel() may block in Binder; never block the waiter.
+                    canceller.execute(flight.cancel);
+                }
             }
         }
     }

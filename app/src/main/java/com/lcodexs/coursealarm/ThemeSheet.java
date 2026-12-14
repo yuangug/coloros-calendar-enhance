@@ -80,8 +80,7 @@ final class ThemeSheet {
             Object d = style != 0
                     ? cls.getConstructor(Context.class, int.class).newInstance(a, style)
                     : cls.getConstructor(Context.class).newInstance(a);
-            Ref.callName(d, "setContentView", content);
-            quiet(d, "setBackgroundBlur", Boolean.TRUE);      // 面板毛玻璃
+            CouiPanelCompat.setContent(a, (Dialog) d, content);
             quiet(d, "setCanPullUp", Boolean.FALSE);
             quiet(d, "setDraggable", Boolean.FALSE);          // 内容里有横滑色卡，别跟手
             quiet(d, "setCanceledOnTouchOutside", Boolean.TRUE);
@@ -216,6 +215,7 @@ final class ThemeSheet {
             chip.setLayoutParams(chipLp(widths[i]));
             chip.setOnClickListener(v -> {
                 ThemeStore.setStyle(a, value);
+                BarMode.refreshBackdrop(a);
                 HostTablePage.repaint();
                 buildMain();
                 Logx.i(T, "课程卡样式 → " + styles[value] + " (" + NingGuang.describe(a) + ")");
@@ -224,14 +224,13 @@ final class ThemeSheet {
         }
         content.addView(ngRow);
 
-        NingGuang.Tokens tk = NingGuang.tokens(a);
         String hint;
         if (curStyle == ThemeStore.STYLE_LIQUID) {
-            hint = "液态玻璃：背景按 SDF 法线位移重采样（真折射）+ 边缘色散 + 一圈镜面高光 + 内侧厚度阴影"
-                    + "（AGSL · 每帧现算，采样源＝页面真实背景层）";
+            hint = "液态玻璃：透过卡片看见背景折射，底部渐显课程颜色";
+        } else if (curStyle == ThemeStore.STYLE_NINGGUANG) {
+            hint = "凝光：柔化卡片下方的背景，沿边缘呈现柔和的轮廓光";
         } else {
-            hint = "凝光：磨砂模糊 + 材质混色 + 内晕 + 轮廓光，材质参数直接取宿主底栏那一档（"
-                    + NativeMaterial.dump(NativeMaterial.get(a)) + "）";
+            hint = "经典：使用课程设置中的背景色";
         }
         content.addView(hintText(hint));
     }

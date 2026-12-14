@@ -22,8 +22,13 @@ final class CourseMutations {
         final String message;
         final long calendarId;
         final String undoToken;
+        final String committedTableConfig;
         Result(boolean ok, String message, long calendarId, String token) {
+            this(ok, message, calendarId, token, null);
+        }
+        Result(boolean ok, String message, long calendarId, String token, String committedTableConfig) {
             this.success = ok; this.message = message; this.calendarId = calendarId; this.undoToken = token;
+            this.committedTableConfig = committedTableConfig;
         }
     }
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor(r -> new Thread(r, "course-mutations"));
@@ -74,6 +79,81 @@ final class CourseMutations {
     static void importCourses(Context context, TableCtx frozen, List<Course> courses, Mode mode,
                               String name, Completion completion) {
         submit(context, completion, () -> performImport(frozen, courses, mode, name));
+    }
+
+    /**
+     * Background importer entrypoint. It deliberately executes inside the hooked calendar process,
+     * then uses the same journal, assertions and non-yield transaction as an interactive replace.
+     */
+    static Result importAutoSync(Context context, String owner, long calendarId, String expectedIdentity, String revision,
+                                 String expectedTableHash, String encodedCourses, String proposedConfig) throws Exception {
+        if (!CourseAutoSyncHost.AVAILABLE) throw new IllegalStateException("当前版本未启用自动同步");
+        if (app == null) init(context);
+        FutureTask<Result> task = new FutureTask<>(() -> {
+            synchronized (CourseSyncTargets.WRITE_LOCK) {
+                requireBackend();
+                CourseAutoSyncSettings.requireWriteTarget(app, owner, calendarId, expectedIdentity, revision);
+                CourseSyncTargets target;
+                try { target = CourseSyncTargets.get(app, calendarId, expectedIdentity); }
+                catch (IllegalStateException invalid) {
+                    throw new CourseSyncReplay.Failure(CourseSyncReplay.Problem.TARGET, "原同步目标已删除或不可用，请重新选择课表");
+                }
+                TableCtx frozen = target.table;
+                if (!CourseAutoSyncCodec.tableFingerprint(frozen.tableJson).equals(expectedTableHash))
+                    throw new CourseSyncReplay.Failure(CourseSyncReplay.Problem.TARGET, "目标课表设置已变化，请在「同步到课表」中重新确认");
+                TableCtx parseTable = proposedConfig == null ? frozen
+                        : TableCtx.fromMetadata(calendarId, target.name, proposedConfig);
+                List<Course> courses = CourseAutoSyncCodec.decodeCourses(encodedCourses, parseTable.weekCount, parseTable.nodeCount());
+                if ((proposedConfig == null || sameAutoSyncTiming(frozen, parseTable)) && sameAutoSyncCourses(calendarId, courses))
+                    return new Result(true, "", calendarId, null);
+                return performImport(frozen, courses, Mode.REPLACE, "自动同步课表", null, proposedConfig, true);
+            }
+        });
+        WORK.execute(task);
+        Result result = task.get(8, TimeUnit.MINUTES);
+        if (result.success && !result.message.isEmpty()) UI.post(() -> {
+            refresh(); queueAlarmRefresh();
+            if (result.undoToken != null) UndoBar.show("已自动更新课表", result.undoToken);
+        });
+        return result;
+    }
+
+    private static boolean sameAutoSyncTiming(TableCtx current, TableCtx incoming) {
+        try {
+            return current.termDate().equals(incoming.termDate()) && current.weekCount == incoming.weekCount
+                    && Arrays.equals(current.periodStart, incoming.periodStart)
+                    && Arrays.equals(current.periodEnd, incoming.periodEnd);
+        } catch (RuntimeException ignored) { return false; }
+    }
+
+    private static boolean sameAutoSyncCourses(long calendarId, List<Course> incoming) throws Exception {
+        Map<String, Integer> expected = courseSet(incoming);
+        Map<String, Integer> existing = new HashMap<>();
+        int count = 0;
+        for (Row row : rows("events", "calendar_id", calendarId)) {
+            if (number(row.values, "deleted") != 0
+                    || number(row.values, "hasExtendedProperties") != CourseWriter.COURSE_EXT_PROP) continue;
+            Course course = CourseClipboard.read(row.values.getAsString("events_json_extensions"));
+            existing.merge(autoSyncCourseKey(course), 1, Integer::sum);
+            count++;
+        }
+        return count == incoming.size() && expected.equals(existing);
+    }
+
+    private static Map<String, Integer> courseSet(List<Course> courses) {
+        Map<String, Integer> result = new HashMap<>();
+        for (Course course : courses) result.merge(autoSyncCourseKey(course), 1, Integer::sum);
+        return result;
+    }
+
+    private static String autoSyncCourseKey(Course course) {
+        JSONArray weeks = new JSONArray();
+        for (int week = course.weeks.nextSetBit(1); week >= 0; week = course.weeks.nextSetBit(week + 1))
+            weeks.put(week);
+        return new JSONArray().put(course.name == null ? "" : course.name.trim())
+                .put(course.teacher == null ? "" : course.teacher.trim())
+                .put(course.room == null ? "" : course.room.trim()).put(course.color).put(course.day)
+                .put(course.startNode).put(course.endNode).put(weeks).toString();
     }
 
     static void captureDrag(Activity activity, Object nativeCourse, int week, DragSession.Callback callback) {
@@ -323,9 +403,17 @@ final class CourseMutations {
             requireBackend();
             if (ids.isEmpty()) throw new IllegalArgumentException("没有选择课表");
             Record record = new Record("已删除 " + ids.size() + " 张课表", ids.get(0));
+            Set<String> autoSyncIdentities = CourseAutoSyncHost.AVAILABLE ? new LinkedHashSet<>() : Collections.emptySet();
             for (long id : new LinkedHashSet<>(ids)) {
                 Row cal = read("calendars", id);
                 if (cal == null || !isCourseCalendar(cal.values)) throw new IllegalStateException("课表已变更");
+                if (CourseAutoSyncHost.AVAILABLE) {
+                    try { autoSyncIdentities.add(TableSettings.refresh(app, id).identity); }
+                    catch (Exception identityError) {
+                        // A table that could not have been bound for auto-sync can still be deleted.
+                        Logx.w(CourseAlarmEntry.TAG, "删除课表前无法读取自动同步身份 id=" + id + ": " + identityError);
+                    }
+                }
                 record.before.add(cal);
                 for (Row event : rows("events", "calendar_id", id)) snapshotEvent(record.before, event.id);
             }
@@ -334,7 +422,10 @@ final class CourseMutations {
                 ops.add(ContentProviderOperation.newDelete(uri("events")).withSelection("calendar_id=?", args(id)).withYieldAllowed(false).build());
                 ops.add(ContentProviderOperation.newDelete(uri("calendars")).withSelection("_id=?", args(id)).withExpectedCount(1).withYieldAllowed(false).build());
             }
-            return commit(record, ops, Collections.emptyList(), ids.contains(record.selectedBefore));
+            Result result = commit(record, ops, Collections.emptyList(), ids.contains(record.selectedBefore));
+            if (CourseAutoSyncHost.AVAILABLE && result.success) for (String identity : autoSyncIdentities)
+                CourseAutoSyncSettings.tableDeleted(app, identity);
+            return result;
         });
     }
 
@@ -384,6 +475,10 @@ final class CourseMutations {
     }
     private static Result performImport(TableCtx frozen,List<Course> courses,Mode mode,String name,
                                         String pastedJson,String proposedConfig) throws Exception {
+        return performImport(frozen, courses, mode, name, pastedJson, proposedConfig, false);
+    }
+    private static Result performImport(TableCtx frozen,List<Course> courses,Mode mode,String name,
+                                        String pastedJson,String proposedConfig,boolean verifiedSyncTarget) throws Exception {
         requireBackend();
         if (courses == null || courses.isEmpty()) throw new IllegalArgumentException("没有有效课程，原课表未改动");
         if (frozen.backendAuthority != null && !backend.authority.equals(frozen.backendAuthority))
@@ -399,7 +494,7 @@ final class CourseMutations {
         boolean timingChanged=false;
         String effectiveJson=currentJson;
         if(proposedConfig!=null) {
-            long selected=TableCtx.hostCurrentTableId(app);
+            long selected=verifiedSyncTarget ? frozen.calendarId : TableCtx.hostCurrentTableId(app);
             if(selected>0 && selected!=frozen.calendarId)
                 throw new IllegalStateException("当前课表已切换，请重新预览导入");
             TableCtx old=TableCtx.fromMetadata(frozen.calendarId,frozen.tableName,currentJson);
@@ -541,7 +636,11 @@ final class CourseMutations {
         }
         // Do not split a replacement into separate provider transactions to bypass Binder limits.
         if (operations.size() > 1500) throw new IllegalArgumentException("单次事务过大，请减少课程后重试");
-        return commit(record, operations, inserted, create);
+        Result result = commit(record, operations, inserted, create);
+        // Only advance a background binding to the exact configuration accepted in its own batch.
+        // Re-reading the calendar after commit could silently approve a later manual edit.
+        return result.success && timingChanged
+                ? new Result(true, result.message, result.calendarId, result.undoToken, tableJson) : result;
     }
 
     private static Result commit(Record record, ArrayList<ContentProviderOperation> operations,
@@ -664,6 +763,7 @@ final class CourseMutations {
                 }
                 record.state = "UNDO_APPLIED"; save(record);
                 if (!restored(record)) throw new IllegalStateException("恢复写入已提交，但结果核对不一致；恢复记录已保留");
+                if (CourseAutoSyncHost.AVAILABLE) restoreDeletedAutoSyncTables(record);
                 if (record.message.startsWith("已调整")) UI.post(CourseMutations::queueAlarmRefresh);
                 if (TableCtx.hostCurrentTableId(app) == record.selectedAfter) select(record.selectedBefore);
                 record.state = "UNDONE"; save(record); pending = null;
@@ -679,6 +779,21 @@ final class CourseMutations {
                 UI.post(() -> { refresh(); UndoBar.finish(token, "撤回失败：" + rootMessage(error)); });
             }
         });
+    }
+
+    private static void restoreDeletedAutoSyncTables(Record record) {
+        for (Row before : record.before) {
+            if (!"calendars".equals(before.table) || before.absent) continue;
+            Row after = findRow(record.after, before.key());
+            boolean deletedByOperation = after == null || after.absent || number(after.values, "deleted") != 0;
+            if (!deletedByOperation) continue;
+            try {
+                TableSettings.State restored = TableSettings.refresh(app, before.id);
+                CourseAutoSyncSettings.tableRestored(app, restored.identity);
+            } catch (Exception error) {
+                Logx.w(CourseAlarmEntry.TAG, "撤回后恢复课表自动同步排程失败 id=" + before.id + ": " + error);
+            }
+        }
     }
 
     private static ArrayList<ContentProviderOperation> buildUndo(Record record, List<Row> current) throws Exception {

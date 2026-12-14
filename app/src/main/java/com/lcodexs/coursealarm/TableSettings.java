@@ -115,11 +115,17 @@ final class TableSettings {
         edit.remove("finish_week_" + identity).remove("finished_monday_" + identity);
     }
 
+    static String celebrationKey(String identity, long termDay) {
+        return "celebration_" + identity + "_" + termDay;
+    }
+
     /** New-table creation may explicitly reset an otherwise empty legacy identity. */
     static void resetForNewTable(Context context, long calendarId) throws Exception {
         State current = refresh(context, calendarId);
         SharedPreferences.Editor edit = preferences(context).edit().remove(key(current.identity));
         clearFinishWeek(edit, current.identity);
+        for (String entry : preferences(context).getAll().keySet())
+            if (entry.startsWith("celebration_" + current.identity + "_")) edit.remove(entry);
         CourseLiveSettings.removeForNewTable(edit, current.identity);
         if (!edit.commit())
             throw new IllegalStateException("新课表设置初始化失败");
@@ -141,7 +147,7 @@ final class TableSettings {
         return identity(calendarId, calendar, HostEntities.local(context));
     }
 
-    private static String identity(long calendarId, Object calendar, boolean local) throws Exception {
+    static String identity(long calendarId, Object calendar, boolean local) throws Exception {
         Object deleted = calendar.getClass().getMethod("getDeleted").invoke(calendar);
         if (deleted instanceof Number && ((Number) deleted).intValue() != 0)
             throw new IllegalStateException("课表已删除");

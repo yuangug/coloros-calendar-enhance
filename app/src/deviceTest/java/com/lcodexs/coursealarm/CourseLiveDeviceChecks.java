@@ -125,18 +125,14 @@ final class CourseLiveDeviceChecks {
                     occurrence.start,occurrence.end,occurrence.reminderAt,id,false,java.time.ZoneId.systemDefault().getId(),0,
                     System.currentTimeMillis(),"","","","","","","","","","",CourseWriter.COURSE_EXT_PROP,"");
             Ref.callName(info,"setAccountName",Ref.callName(data.calendar,"getAccountName"));
-            Ref.callName(info,"setAccountType",Ref.callName(data.calendar,"getAccountType"));
-            if(!Boolean.TRUE.equals(Ref.callName(info,"isCourse")))throw new IllegalStateException("Native info is not course");
+            if (Ref.methodOf(infoClass, "setAccountType", String.class) != null)
+                Ref.callName(info,"setAccountType",Ref.callName(data.calendar,"getAccountType"));
+            if(!CourseLiveHooks.isCourseInfo(info))throw new IllegalStateException("Native info is not course");
             app.getSystemService(NotificationManager.class).createNotificationChannel(new android.app.NotificationChannel(
                     "Calendar_course_channel_default","课程提醒",NotificationManager.IMPORTANCE_DEFAULT));
-            Notification notification=null;
-            for(String owner:new String[]{"com.android.calendar.alerts.l","com.android.calendar.alerts.o"})
-                for(Method method:Class.forName(owner,false,host).getDeclaredMethods()) {
-                    Class<?>[] t=method.getParameterTypes();
-                    if(method.getReturnType()==Notification.class&&t.length==6&&t[0]==Context.class&&t[1].getSimpleName().equals("INotificationInfo")
-                            &&t[2]==int.class&&t[3]==boolean.class&&t[4]==String.class&&t[5]==boolean.class)
-                        notification=(Notification)method.invoke(null,app,info,1,false,"Calendar_course_channel_default",CalendarBackend.LOCAL.equals(data.backendAuthority));
-                }
+            Method factory=CourseLiveHooks.notificationFactory(host);
+            Notification notification=factory==null?null:(Notification)factory.invoke(null,app,info,1,false,
+                    "Calendar_course_channel_default",CalendarBackend.LOCAL.equals(data.backendAuthority));
             if(notification==null)throw new IllegalStateException("No native notification factory");
             android.content.ContentValues alert=new android.content.ContentValues();
             alert.put("event_id",id);alert.put("begin",occurrence.start);alert.put("end",occurrence.end);
@@ -145,7 +141,7 @@ final class CourseLiveDeviceChecks {
             app.getContentResolver().delete(alerts,"event_id=?",new String[]{Long.toString(id)});
             app.getContentResolver().insert(alerts,alert);
             app.getSystemService(NotificationManager.class).notify("tag_normal_remind",(int)id,notification);
-            if(input.optBoolean("fluid",true)) {
+            if(input.optBoolean("fluid",true) && CourseLiveHooks.hasSeedling()) {
                 Class<?> manager=Class.forName("com.android.calendar.seedling.notificationfluidcard.FluidSeedingManager",false,host);
                 Ref.callName(manager.getField("INSTANCE").get(null),"sendFluidSeedingCard",info);
             }
@@ -171,6 +167,10 @@ final class CourseLiveDeviceChecks {
             Notification n=active.getNotification();
             if(active.getId()!=id)continue;
             JSONObject row=new JSONObject().put("tag",active.getTag()).put("key",n.extras.getString(CourseLiveCoordinator.KEY))
+                    .put("progress", n.extras.getInt(Notification.EXTRA_PROGRESS, -1))
+                    .put("max", n.extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1))
+                    .put("promoted", (n.flags & Notification.FLAG_PROMOTED_ONGOING) != 0)
+                    .put("alertOnce", (n.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0)
                     .put("text",n.extras.getCharSequence(Notification.EXTRA_TEXT)).put("retain",(n.flags&Notification.FLAG_AUTO_CANCEL)==0)
                     .put("style",n.extras.getString(Notification.EXTRA_TEMPLATE));
             JSONArray actions=new JSONArray();if(n.actions!=null)for(Notification.Action a:n.actions)actions.put(a.title);

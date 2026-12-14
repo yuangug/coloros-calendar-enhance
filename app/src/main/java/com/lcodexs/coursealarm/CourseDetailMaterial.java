@@ -159,6 +159,8 @@ final class CourseDetailMaterial {
         ThemeLayer themeLayer;
         NativeLayer nativeLayer;
         LiquidCardEffect liquid;
+        CouiKitCourseMaterial compat;
+        CouiKitCourseMaterial.Surface compatSurface;
         GlassScene scene;
         ViewGroup source;
         View sourcePage;
@@ -232,11 +234,11 @@ final class CourseDetailMaterial {
             style = requested;
             neutralInk = themedInk(android.R.attr.textColorPrimary,
                     NingGuang.night(frame.getContext()) ? 0xFFF2F2F2 : 0xFF242424);
-            if (style == ThemeStore.STYLE_LIQUID) {
+            if (style == ThemeStore.STYLE_LIQUID || !NativeCardMaterial.supported(frame.getContext().getClassLoader())) {
                 View page = HostTablePage.rootView();
                 if (Build.VERSION.SDK_INT < 33 || !frame.isHardwareAccelerated()
                         || !(page instanceof ViewGroup) || !page.isAttachedToWindow())
-                    throw new IllegalStateException("液态玻璃需要可用的课表背景和 GPU");
+                    throw new IllegalStateException("详情材质需要可用的课表背景和 GPU");
                 // A different Activity's retained page must never supply this sheet.
                 Object activity = Ref.callName(fragment, "getActivity");
                 if (!(activity instanceof android.app.Activity)
@@ -245,7 +247,12 @@ final class CourseDetailMaterial {
                 sourcePage = page;
                 source = (ViewGroup) page.getRootView();
                 scene = new GlassScene(source, true);
-                liquid = new LiquidCardEffect(frame.getResources().getDisplayMetrics().density);
+                if (style == ThemeStore.STYLE_LIQUID) {
+                    liquid = new LiquidCardEffect(frame.getResources().getDisplayMetrics().density);
+                } else {
+                    compat = new CouiKitCourseMaterial();
+                    compatSurface = compat.new Surface();
+                }
             } else {
                 Object activity = Ref.callName(fragment, "getActivity");
                 View hostRoot = activity instanceof android.app.Activity
@@ -347,8 +354,14 @@ final class CourseDetailMaterial {
                     throw new IllegalStateException("详情背景页面已退出");
                 scene.capture(SystemClock.uptimeMillis());
                 Matrix matrix = betweenWindows(frame, source);
-                if (resized || generation != scene.generation || !previousMatrix.equals(matrix) || liquid.needsRecording()) {
-                    liquid.update(width, height, radius, bottomRadius, matrix, scene);
+                if (compat != null) compat.prepare(scene, NingGuang.night(frame.getContext()));
+                if (resized || generation != scene.generation || !previousMatrix.equals(matrix)
+                        || liquid != null && liquid.needsRecording()) {
+                    if (compatSurface != null) {
+                        if (resized) compatSurface.resize(width, height, radius, bottomRadius,
+                                frame.getResources().getDisplayMetrics().density);
+                        compatSurface.map(matrix);
+                    } else liquid.update(width, height, radius, bottomRadius, matrix, scene);
                     previousMatrix.set(matrix);
                     generation = scene.generation;
                     background.invalidateSelf();
@@ -358,7 +371,9 @@ final class CourseDetailMaterial {
             }
             if (frame.getBackground() != background) replaceBackground(frame, background);
             clearPanelBackgrounds(content);
-            for (View current = content; current != frame; ) {
+            // Calendar 16 puts a solid white background on the list itself,
+            // below the fragment root. Keep child controls and their ripples.
+            for (View current = recycler; current != frame; ) {
                 clear(current);
                 ViewParent parent = current.getParent();
                 if (!(parent instanceof View)) break;
@@ -456,6 +471,7 @@ final class CourseDetailMaterial {
             if (themeLayer != null) { frame.removeView(themeLayer); themeLayer = null; }
             if (nativeLayer != null) { frame.removeView(nativeLayer); nativeLayer = null; }
             if (liquid != null) { liquid.release(); liquid = null; }
+            if (compat != null) { compat.release(); compat = null; compatSurface = null; }
             if (scene != null) { scene.release(); scene = null; }
             source = null;
             sourcePage = null;
@@ -596,6 +612,8 @@ final class CourseDetailMaterial {
                 canvas.clipPath(session.shape);
                 if (session.liquid != null && canvas.isHardwareAccelerated()) {
                     session.liquid.draw(canvas, session.courseColor, session.tint);
+                } else if (session.compatSurface != null && canvas.isHardwareAccelerated()) {
+                    session.compatSurface.draw(canvas, session.width, session.height);
                 } else if (session.material != null) {
                     // Native layers are siblings below the unchanged content.
                 } else {

@@ -11,15 +11,43 @@ import java.util.Locale;
 final class ShiguangImport {
     static final class Source {
         final ShiguangCatalog.Adapter adapter;
-        final String script, bridge;
+        final String script, bridge, pageTools;
+        final boolean frameAware, usesSessionStorage;
         Source(ShiguangCatalog.Adapter a) throws Exception {
             adapter = a;
             script = a.localXit ? "" : ShiguangCatalog.script(a);
             bridge = a.localXit ? ShiguangCatalog.bundledScript("xit.js") : ShiguangCatalog.bridge();
+            pageTools = a.localXit ? "" : ShiguangCatalog.bundledScript("sync-page.js");
+            frameAware = script.contains(".frames") || script.contains("contentWindow") || script.contains("contentDocument")
+                    || script.contains("window.parent") || script.contains("window.top");
+            usesSessionStorage = script.contains("sessionStorage");
+        }
+        String bootstrap(String token, String mode, org.json.JSONObject page, String xitBody) throws org.json.JSONException {
+            String arg = org.json.JSONObject.quote(token);
+            if (adapter.localXit) {
+                if (xitBody != null) arg += "," + org.json.JSONObject.quote(xitBody);
+            } else if (mode != null) {
+                arg += "," + pageTools + "," + new org.json.JSONObject().put("mode", mode)
+                        .put("frameAware", frameAware).put("page", page);
+            }
+            return bridge + "(" + arg + ")";
+        }
+        void runAdapter(android.webkit.WebView web) {
+            // Warehouse entries are complete classic scripts with their own entry point.
+            // Only the bridge is a function that takes the message-channel token.
+            web.evaluateJavascript(script, null);
         }
     }
 
     static void open(Activity activity) {
+        open(activity, null, null);
+    }
+
+    static void openForAutoSync(Activity activity, CourseSyncTargets.Choice choice, Runnable onBound) {
+        open(activity, choice, onBound);
+    }
+
+    private static void open(Activity activity, CourseSyncTargets.Choice choice, Runnable onBound) {
         if (!TransferUi.alive(activity)) return;
         RescheduleNativeUi.Page page = null;
         try {
@@ -90,7 +118,11 @@ final class ShiguangImport {
                                     Source source = new Source(selected);
                                     activity.runOnUiThread(() -> {
                                         list.setEnabled(true);
-                                        if (visible(activity, screen)) JwWebView.open(activity, source, screen.dialog::dismiss);
+                                        if (visible(activity, screen)) {
+                                            if (choice == null) JwWebView.open(activity, source, screen.dialog::dismiss);
+                                            else JwWebView.openForAutoSync(activity, source, screen.dialog::dismiss,
+                                                    choice, onBound);
+                                        }
                                     });
                                 } catch (Exception e) {
                                     activity.runOnUiThread(() -> { list.setEnabled(true); if (visible(activity, screen)) state.setText(e.getMessage()); });

@@ -2,9 +2,6 @@ package com.lcodexs.coursealarm;
 
 import android.app.Application;
 import android.content.Context;
-import android.os.Handler;
-import android.os.Looper;
-import android.widget.Toast;
 
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -82,12 +79,6 @@ public final class CourseAlarmEntry extends XposedModule {
         if (PKG_CALENDAR.equals(pkg)) ShiguangCatalog.setModulePath(getModuleApplicationInfo().sourceDir);
         Prefs.init(app);
 
-        new Handler(Looper.getMainLooper()).post(() -> {
-            try {
-                Toast.makeText(app, "课程早晨闹钟 注入成功", Toast.LENGTH_SHORT).show();
-            } catch (Throwable ignored) {
-            }
-        });
         Logx.i(TAG, "attach pkg=" + pkg + " loader=" + hostLoader);
 
         try {

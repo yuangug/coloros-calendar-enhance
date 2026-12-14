@@ -1,12 +1,18 @@
 package com.lcodexs.coursealarm;
 
 import android.app.Activity;
+import android.graphics.Canvas;
 import android.content.Context;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageView;
 
-import java.lang.reflect.Method;
+import java.lang.ref.WeakReference;
 
 /**
  * 底栏左右两个圆钮的「按页面独立」逻辑。
@@ -23,9 +29,10 @@ final class BarMode {
     /** 是否处在课程表页（决定点击归属） */
     static volatile boolean active = false;
 
-    private static Drawable savedLeft;
-    private static Drawable savedRight;
-    private static java.lang.ref.WeakReference<Activity> owner = new java.lang.ref.WeakReference<>(null);
+    private static LegacyIcon leftIcon, rightIcon;
+    private static WeakReference<Activity> owner = new WeakReference<>(null);
+    private static ButtonMaterial leftMaterial;
+    private static ButtonMaterial rightMaterial;
 
     private BarMode() {
     }
@@ -33,39 +40,40 @@ final class BarMode {
     static void enter(Activity a) {
         if (active && owner.get() == a) {
             syncAccessories(a);
+            syncButtonMaterials(a);
             setWindowBackdrop(a, true);
             selectSegment(a, 2);
             return;
         }
         Activity previous = owner.get();
         if (active && previous != null && previous != a) exit(previous);
-        owner = new java.lang.ref.WeakReference<>(a);
+        owner = new WeakReference<>(a);
         active = true;
         if (MainTabHook.newBar) {
             enterNew(a);
             return;
         }
-        // 左＝课表自己的视图按钮（宿主那两个圆角矩形图标），右＝课表 ⋮
-        swapIcon(a, "float_view_menu_button", "menu_mouth_handoff_default_icon_v2", true);
-        swapIcon(a, "float_add_button", "table_action_more", false);
+        syncAccessories(a);
         setBarBackdrop(a, true);
+        syncButtonMaterials(a);
         setWindowBackdrop(a, true);
-        hardenButtons(a, true);
         selectSegment(a, 2);
     }
 
     static void exit(Activity a) {
+        if (!active || owner.get() != a) return;
         active = false;
         owner.clear();
+        clearButtonMaterials();
         if (MainTabHook.newBar) {
             exitNew(a);
             return;
         }
-        restoreIcon(a, "float_view_menu_button", true);
-        restoreIcon(a, "float_add_button", false);
+        if (leftIcon!=null) leftIcon.restore();
+        if (rightIcon!=null) rightIcon.restore();
+        leftIcon=rightIcon=null;
         setBarBackdrop(a, false);
         setWindowBackdrop(a, false);
-        hardenButtons(a, false);
     }
 
     // ── 17.x 新底栏（COUIBottomFloatingAccessoryNavigationBar） ───────────────
@@ -75,7 +83,25 @@ final class BarMode {
 
     /** Native Fragment initialization can overwrite the icons after onResume. */
     static void syncAccessories(Activity activity) {
-        if (!active || !MainTabHook.newBar) return;
+        if (!active || owner.get()!=activity) return;
+        View backdrop=barBackdrop.get();
+        if (backdrop==null || !backdrop.isAttachedToWindow()) setBarBackdrop(activity,true);
+        else if (backdrop.getVisibility()==View.VISIBLE) backdrop.setVisibility(View.INVISIBLE);
+        if (!MainTabHook.newBar) {
+            // Calendar's fragment can reset both icons after our first frame, including
+            // a late '+' on the right. Never take over the wrapper's press animation.
+            boolean rebind=leftIcon==null || rightIcon==null ||
+                    !leftIcon.attached() || !rightIcon.attached();
+            if (rebind) {
+                leftIcon=LegacyIcon.bind(activity,"float_view_menu_button","menu_mouth_handoff_default_icon_v2",
+                        "选择周次",leftIcon);
+                rightIcon=LegacyIcon.bind(activity,"float_add_button","table_action_more","更多",rightIcon);
+                syncButtonMaterials(activity);
+            }
+            if (leftIcon!=null) leftIcon.sync();
+            if (rightIcon!=null) rightIcon.sync();
+            return;
+        }
         Object bar = NewBar.barOf(activity);
         if (bar == null) return;
         Drawable start = NewBar.accessoryIcon(bar, true), end = NewBar.accessoryIcon(bar, false);
@@ -127,47 +153,34 @@ final class BarMode {
     /** 主题在课表页里被改过：把顶部留白条同步刷一遍（底栏底衬是恒透明的，不用重刷） */
     static void refreshBackdrop(Activity a) {
         if (!active || a == null) return;
+        syncButtonMaterials(a);
         setWindowBackdrop(a, true);
     }
 
-    // ── 圆钮底色 ────────────────────────────────────────────────────────────
-
-    private static android.graphics.drawable.Drawable savedLeftBg, savedRightBg;
-
-    /**
-     * 两个圆钮本身是 BlurButtonWrapperView（内部 InnerShadowView 画的半透明白圈），
-     * 底栏底衬透明以后，白圈会跟着底下的背景图染色 —— 原生界面上它是不透的白。
-     * 课表页把它们套一层实心白圆底，离开时把原背景还回去。
-     */
-    private static void hardenButtons(Activity a, boolean on) {
-        harden(a, "float_view_menu_button", on, true);
-        harden(a, "float_add_button", on, false);
-    }
-
-    private static void harden(Activity a, String idName, boolean on, boolean left) {
-        View v = a.findViewById(id(a, idName));
-        if (v == null) return;
-        if (on) {
-            if (left) {
-                if (savedLeftBg == null) savedLeftBg = v.getBackground();
-            } else {
-                if (savedRightBg == null) savedRightBg = v.getBackground();
-            }
-            v.setBackground(whiteCircle(a));
-            Logx.i(T, "圆钮实心白底 → " + idName);
-        } else {
-            android.graphics.drawable.Drawable d = left ? savedLeftBg : savedRightBg;
-            v.setBackground(d);
-            if (left) savedLeftBg = null; else savedRightBg = null;
-            Logx.i(T, "圆钮底色已还原 " + idName);
+    private static void syncButtonMaterials(Activity activity) {
+        boolean useLegacyMaterial = !MainTabHook.newBar
+                && ThemeStore.style(activity) == ThemeStore.STYLE_NINGGUANG
+                && Build.VERSION.SDK_INT >= 33
+                && !NativeCardMaterial.supported(activity.getClassLoader());
+        if (!useLegacyMaterial) {
+            clearButtonMaterials();
+            return;
         }
+        leftMaterial = ButtonMaterial.sync(activity, leftMaterial, "float_view_menu_button");
+        rightMaterial = ButtonMaterial.sync(activity, rightMaterial, "float_add_button");
     }
 
-    private static android.graphics.drawable.Drawable whiteCircle(Activity a) {
-        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-        g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-        g.setColor(0xFFFFFFFF);
-        return g;
+    private static void clearButtonMaterials() {
+        ButtonMaterial left = leftMaterial, right = rightMaterial;
+        leftMaterial = rightMaterial = null;
+        if (left != null) left.release();
+        if (right != null && right != left) right.release();
+    }
+
+    private static void materialFailed(ButtonMaterial material) {
+        if (leftMaterial == material) leftMaterial = null;
+        if (rightMaterial == material) rightMaterial = null;
+        material.release();
     }
 
     // ── 顶部留白条 ──────────────────────────────────────────────────────────
@@ -200,27 +213,33 @@ final class BarMode {
 
     // ── 底栏底衬 ────────────────────────────────────────────────────────────
 
-    private static android.graphics.drawable.Drawable savedBarBg;
+    private static WeakReference<View> barBackdrop = new WeakReference<>(null);
+    private static int barVisibility;
+    private static long retryBackdropAt;
 
     /**
-     * 底栏自己有一条 @color/floating_button_bg_color 的实心底衬（bottom_blur_view）。
-     * 课表页设了背景图/底色时，这条白底会在页面底部留一条白边，所以进页时把它调透明，
-     * 离开时把原来的 Drawable 还回去（不重建，不丢宿主自己的毛玻璃样式）。
+     * MainCalendarFragment 在初始化末尾还会把底衬改为 botton_no_blur_bg 白色渐变。
+     * 只隐藏这一层，保留宿主对 Drawable 的后续更新和按钮各自的材质。
      */
     private static void setBarBackdrop(Activity a, boolean transparent) {
-        View v = a.findViewById(id(a, "bottom_blur_view"));
-        if (v == null) {
-            Logx.w(T, "bottom_blur_view 不存在");
+        if (!transparent) {
+            View original = barBackdrop.get();
+            if (original != null && original.getVisibility()==View.INVISIBLE)
+                original.setVisibility(barVisibility);
+            barBackdrop.clear();
+            retryBackdropAt=0;
             return;
         }
-        if (transparent) {
-            if (savedBarBg == null) savedBarBg = v.getBackground();
-            v.setBackgroundColor(0x00000000);
-            Logx.i(T, "底栏底衬 → 透明（露出课表主题）");
-        } else if (savedBarBg != null) {
-            v.setBackground(savedBarBg);
-            Logx.i(T, "底栏底衬已还原");
+        if (android.os.SystemClock.uptimeMillis()<retryBackdropAt) return;
+        View v = a.findViewById(id(a, "bottom_blur_view"));
+        if (v == null) {
+            retryBackdropAt=android.os.SystemClock.uptimeMillis()+500;
+            return;
         }
+        if (barBackdrop.get() == v) return;
+        barBackdrop = new WeakReference<>(v);
+        barVisibility=v.getVisibility();
+        if (barVisibility==View.VISIBLE) v.setVisibility(View.INVISIBLE);
     }
 
     /**
@@ -247,44 +266,49 @@ final class BarMode {
 
     // ── 图标 ───────────────────────────────────────────────────────────────
 
-    private static void swapIcon(Activity a, String viewIdName, String drawableName, boolean left) {
-        View wrapper = a.findViewById(id(a, viewIdName));
-        if (wrapper == null) {
-            Logx.w(T, "bottom button 不存在: " + viewIdName);
-            return;
+    static View moreButton(Activity a) {
+        if (!active || owner.get() != a) return null;
+        if (!MainTabHook.newBar) return a.findViewById(id(a, "float_add_button"));
+        Object bar = NewBar.barOf(a);
+        return bar != null && Ref.callName(bar, "getEndAccessoryView") instanceof View v ? v : null;
+    }
+
+    private static final class LegacyIcon {
+        final View wrapper;
+        final ImageView icon;
+        final Drawable course;
+        final String label;
+        final CharSequence originalLabel;
+        Drawable original;
+
+        static LegacyIcon bind(Activity a,String name,String drawable,String label,LegacyIcon prior) {
+            View wrapper=a.findViewById(id(a,name));
+            if(prior!=null && prior.wrapper==wrapper && prior.attached()) return prior;
+            if(prior!=null) prior.restore();
+            if(wrapper==null) return null;
+            View image=wrapper.findViewById(id(a,"img_button"));
+            if(image==null && Ref.callAny(wrapper,"getIconView") instanceof ImageView iv) image=iv;
+            int resource=a.getResources().getIdentifier(drawable,"drawable",a.getPackageName());
+            if(!(image instanceof ImageView iv) || resource==0) return null;
+            return new LegacyIcon(wrapper,iv,a.getDrawable(resource).mutate(),label);
         }
-        int res = a.getResources().getIdentifier(drawableName, "drawable", a.getPackageName());
-        if (res == 0) {
-            Logx.w(T, "drawable 不存在: " + drawableName);
-            return;
+        LegacyIcon(View wrapper,ImageView icon,Drawable course,String label) {
+            this.wrapper=wrapper; this.icon=icon; this.course=course; this.label=label;
+            originalLabel=wrapper.getContentDescription();
+            original=icon.getDrawable();
         }
-        ImageView iv = iconView(wrapper);
-        if (iv != null) {
-            Drawable now = iv.getDrawable();
-            if (left) {
-                if (savedLeft == null) savedLeft = now;
-            } else {
-                if (savedRight == null) savedRight = now;
+        boolean attached() { return icon.isAttachedToWindow() && wrapper.isAttachedToWindow(); }
+        void sync() {
+            if(icon.getDrawable()!=course) {
+                if(icon.getDrawable()!=null) original=icon.getDrawable();
+                icon.setImageDrawable(course);
             }
+            if(!label.contentEquals(String.valueOf(wrapper.getContentDescription()))) wrapper.setContentDescription(label);
         }
-        Method set = Ref.methodOf(wrapper.getClass(), "setButtonIcon", int.class);
-        Ref.call(wrapper, set, res);
-        Logx.i(T, "bottom " + (left ? "左" : "右") + " 图标 → " + drawableName);
-    }
-
-    private static void restoreIcon(Activity a, String viewIdName, boolean left) {
-        Drawable saved = left ? savedLeft : savedRight;
-        if (saved == null) return;
-        View wrapper = a.findViewById(id(a, viewIdName));
-        if (wrapper == null) return;
-        ImageView iv = iconView(wrapper);
-        if (iv != null) iv.setImageDrawable(saved);
-        Logx.i(T, "bottom " + (left ? "左" : "右") + " 图标已还原");
-    }
-
-    private static ImageView iconView(View wrapper) {
-        Object v = Ref.callAny(wrapper, "getIconView");
-        return v instanceof ImageView ? (ImageView) v : null;
+        void restore() {
+            if(icon.getDrawable()==course) icon.setImageDrawable(original);
+            wrapper.setContentDescription(originalLabel);
+        }
     }
 
     // ── 分段按钮 ───────────────────────────────────────────────────────────
@@ -311,6 +335,136 @@ final class BarMode {
 
     private static int id(Context c, String name) {
         return c.getResources().getIdentifier(name, "id", c.getPackageName());
+    }
+
+    private static final class ButtonMaterial {
+        private final ViewGroup wrapper;
+        private final View shadow;
+        private final int oldVisibility;
+        private final ButtonMaterialView overlay;
+        private boolean released;
+
+        private ButtonMaterial(ViewGroup wrapper, View shadow) {
+            this.wrapper = wrapper;
+            this.shadow = shadow;
+            oldVisibility = shadow.getVisibility();
+            overlay = new ButtonMaterialView(wrapper.getContext(), this);
+            wrapper.addView(overlay, 0,
+                    new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+            shadow.setVisibility(View.INVISIBLE);
+            Logx.i(T, "底栏圆钮启用 COUI-Kit 凝光 → " + wrapper.getResources()
+                    .getResourceEntryName(wrapper.getId()));
+        }
+
+        static ButtonMaterial sync(Activity activity, ButtonMaterial current, String idName) {
+            View view = activity.findViewById(id(activity, idName));
+            if (!(view instanceof ViewGroup group)) {
+                if (current != null) current.release();
+                Logx.w(T, "COUI-Kit 底栏材质控件不存在: " + idName);
+                return null;
+            }
+            if (current != null && current.wrapper == group && !current.released) return current;
+            if (current != null) current.release();
+            View shadow = group.findViewById(id(activity, "shadow_view"));
+            if (shadow == null) {
+                Logx.w(T, "COUI-Kit 底栏材质缺少 shadow_view: " + idName);
+                return null;
+            }
+            try {
+                return new ButtonMaterial(group, shadow);
+            } catch (RuntimeException | LinkageError failure) {
+                Logx.w(T, "COUI-Kit 底栏材质安装失败，保留宿主圆钮: " + failure);
+                return null;
+            }
+        }
+
+        void failed() {
+            if (!released) materialFailed(this);
+        }
+
+        void release() {
+            if (released) return;
+            released = true;
+            overlay.releaseMaterial();
+            if (shadow.getParent() != null) shadow.setVisibility(oldVisibility);
+            if (overlay.getParent() instanceof ViewGroup parent) parent.removeView(overlay);
+        }
+    }
+
+    private static final class ButtonMaterialView extends View {
+        private final ButtonMaterial binding;
+        private final RectF bounds = new RectF();
+        private final Path clip = new Path();
+        private LegacyNingGuangSurface material;
+        private boolean released;
+
+        ButtonMaterialView(Context context, ButtonMaterial binding) {
+            super(context);
+            this.binding = binding;
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            setClickable(false);
+            setFocusable(false);
+            setWillNotDraw(false);
+            setBackground(new GradientDrawable() {{
+                setShape(GradientDrawable.OVAL);
+                setColor(android.graphics.Color.TRANSPARENT);
+            }});
+            setClipToOutline(true);
+            setDuplicateParentStateEnabled(true);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (released || Build.VERSION.SDK_INT < 33) return;
+            try {
+                material = new LegacyNingGuangSurface(this, -1f, binding::failed);
+            } catch (RuntimeException | LinkageError failure) {
+                Logx.w(T, "COUI-Kit 底栏凝光初始化失败: " + failure);
+                binding.failed();
+            }
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            bounds.set(0, 0, width, height);
+            clip.reset();
+            if (width > 0 && height > 0)
+                clip.addRoundRect(bounds, Math.min(width, height) / 2f,
+                        Math.min(width, height) / 2f, Path.Direction.CW);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (material == null || released || !canvas.isHardwareAccelerated()) return;
+            int save = canvas.save();
+            try {
+                canvas.clipPath(clip);
+                material.draw(canvas);
+            } catch (RuntimeException | LinkageError | OutOfMemoryError failure) {
+                Logx.w(T, "COUI-Kit 底栏凝光绘制失败: " + failure);
+                binding.failed();
+            } finally {
+                canvas.restoreToCount(save);
+            }
+        }
+
+        void releaseMaterial() {
+            if (released) return;
+            released = true;
+            if (material != null) material.release();
+            material = null;
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (material != null) material.release();
+            material = null;
+            super.onDetachedFromWindow();
+        }
     }
 }
 

@@ -22,6 +22,7 @@ final class WeekFinishSchedule {
     private final LocalDate firstDay, firstMonday;
     private final long termStart;
     private final long[] mondays, lastEnd;
+    private long finalClassEnd = NONE;
 
     WeekFinishSchedule(long termBegin, int count, ZoneId zone) {
         if (termBegin <= 0 || count < 1 || count > 104) throw new IllegalArgumentException("无效学期");
@@ -85,9 +86,27 @@ final class WeekFinishSchedule {
 
     private void include(long start, long duration) {
         long end = Math.addExact(start, duration);
+        if (start >= termStart && start < mondays[lastEnd.length])
+            finalClassEnd = Math.max(finalClassEnd, end);
         // A Sunday course can still be in progress on Monday. Intervals are [start, end).
         for (int i = Math.max(0, index(start)); i < lastEnd.length && mondays[i] < end; i++)
             lastEnd[i] = Math.max(lastEnd[i], end);
+    }
+
+    // Independent of the navigation receipt: an empty week, or even an empty term,
+    // does not imply that a class has actually ended.
+    static final long CELEBRATION_MS = 48 * 60 * 60_000L;
+    static final long DISMISSED = -1;
+    long termDay() { return firstDay.toEpochDay(); }
+    record Celebration(boolean visible, boolean premiere, long nextCheck) { }
+
+    Celebration celebration(long now, long firstShown) {
+        if (finalClassEnd == NONE || firstShown < 0)
+            return new Celebration(false, false, NONE);
+        long until = firstShown == 0 ? Long.MAX_VALUE : firstShown + CELEBRATION_MS;
+        if (now >= until || finalClassEnd >= until) return new Celebration(false, false, NONE);
+        if (now < finalClassEnd) return new Celebration(false, false, finalClassEnd);
+        return new Celebration(true, firstShown == 0, firstShown == 0 ? NONE : until);
     }
 
     record Decision(int realIndex, long weekKey, boolean finished, boolean advanced, long nextCheck) {

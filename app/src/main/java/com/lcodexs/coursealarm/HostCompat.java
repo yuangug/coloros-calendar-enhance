@@ -10,7 +10,7 @@ import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Runtime contracts verified against calendar 17.3.70, 17.6.20 and 17.8.0. */
+/** Runtime contracts for the calendar host. */
 // These com.android.calendar classes belong to the host APK, not hidden framework APIs.
 @SuppressLint("PrivateApi")
 final class HostCompat {
@@ -51,7 +51,11 @@ final class HostCompat {
 
     static Method cropImageGetter(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> helper = Class.forName(CREATE_HELPER, false, loader);
-        Method getter = helper.getDeclaredMethod(createSheet(loader).getName().equals("G") ? "u" : "z");
+        Method getter = helper.getDeclaredMethod(switch (createSheet(loader).getName()) {
+            case "F" -> "t"; // 16.24.2
+            case "G" -> "u";
+            default -> "z";
+        });
         if (Modifier.isStatic(getter.getModifiers()) || getter.getReturnType() != android.net.Uri.class)
             throw new NoSuchMethodException("原生裁剪图片入口不兼容");
         getter.setAccessible(true);
@@ -101,10 +105,10 @@ final class HostCompat {
     }
 
     static Object kotlinUnit(ClassLoader loader) throws ReflectiveOperationException {
-        // All three supplied APKs rename kotlin.Unit to kotlin.s and INSTANCE to a.
+        // Calendar 17.x uses kotlin.s; 16.24.2 uses kotlin.u (s is a different type).
         // Look up the singleton by its type so jadx's metadata aliases are irrelevant.
         // Prefer the host's name: the OS itself can also expose kotlin.Unit.
-        for (String name : new String[]{"kotlin.s", "kotlin.Unit"}) {
+        for (String name : new String[]{"kotlin.s", "kotlin.u", "kotlin.Unit"}) {
             Class<?> type;
             try { type = Class.forName(name, false, loader); }
             catch (ClassNotFoundException ignored) { continue; }

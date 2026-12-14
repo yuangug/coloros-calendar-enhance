@@ -131,22 +131,19 @@ final class CourseLiveCoordinator {
             if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
             else app.registerReceiver(receiver, filter);
         });
-        // The already-required page read normally supplies this snapshot; do not compete with first draw.
-        new Handler(android.os.Looper.getMainLooper()).postDelayed(CourseLiveCoordinator::firstReadWhenIdle, 3000);
-    }
-
-    private static void firstReadWhenIdle() {
-        if (loaded) return;
-        if (HostTablePage.loadInFlight())
-            new Handler(android.os.Looper.getMainLooper()).postDelayed(CourseLiveCoordinator::firstReadWhenIdle, 500);
-        else work.post(RELOAD);
+        // Startup notifications must not turn the delayed reconciliation into a second
+        // foreground read. A real reminder can still resolve the table immediately.
+        work.postDelayed(RELOAD, 3000);
     }
 
     static void tableLoaded(HostTableData data) {
         if (work == null || android.os.Looper.myLooper() == work.getLooper()) return;
-        work.removeCallbacks(RELOAD);
         work.post(() -> {
-            try { if (data.sourceTableId == HostTableData.currentTableId(app)) accept(data); }
+            try {
+                if (data.sourceTableId != HostTableData.currentTableId(app)) return;
+                work.removeCallbacks(RELOAD);
+                accept(data);
+            }
             catch (Exception error) { readFailed(error); }
         });
     }
@@ -154,6 +151,7 @@ final class CourseLiveCoordinator {
     static void settingsChanged() {
         Handler handler = work; if (handler == null) return;
         handler.post(() -> {
+            if (!loaded) return; // The first read is already scheduled or waiting for the visible page.
             readFailures = 0; nextReadAt = 0;
             handler.removeCallbacks(RELOAD); handler.postDelayed(RELOAD, 500);
         });
@@ -168,14 +166,21 @@ final class CourseLiveCoordinator {
     // before the native START, without reading the provider on the host's calling thread.
     static boolean afterColdRead(Runnable send) {
         if (loaded || work == null) return false;
+        Handler main = new Handler(android.os.Looper.getMainLooper());
+        java.util.concurrent.atomic.AtomicBoolean sent = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable once = () -> { if (sent.compareAndSet(false, true)) send.run(); };
+        // A synchronous provider call can occupy the worker. Enforce the native send budget
+        // independently on the thread which actually delivers the reminder.
+        main.postDelayed(once, 1500);
         long deadline = android.os.SystemClock.elapsedRealtime() + 1500;
         work.post(new Runnable() {
             @Override public void run() {
+                if (sent.get()) return;
                 if (!loaded && HostTablePage.loadInFlight() && android.os.SystemClock.elapsedRealtime() < deadline) {
                     work.postDelayed(this, 75); return;
                 }
                 try { if (!loaded) reload(true); }
-                finally { new Handler(android.os.Looper.getMainLooper()).post(send); }
+                finally { main.removeCallbacks(once); main.post(once); }
             }
         });
         return true;
@@ -318,7 +323,7 @@ final class CourseLiveCoordinator {
     }
 
     static void notification(Object info, Notification original) {
-        if (work == null || original == null || !Boolean.TRUE.equals(Ref.callName(info, "isCourse"))) return;
+        if (work == null || original == null || !CourseLiveHooks.isCourseInfo(info)) return;
         long id = number(info, "getTargetId"), begin = number(info, "getBeginTime");
         // Force alarms retain their native ringing/snooze actions. Their Seedling lifecycle is handled separately.
         if ((number(info, "getAlertFeatures") & 16) != 0) return;
@@ -330,6 +335,7 @@ final class CourseLiveCoordinator {
             if (item == null || (copy.extras.containsKey("lspx.course.local")
                     && copy.extras.getBoolean("lspx.course.local") != CalendarBackend.LOCAL.equals(item.backend))) return;
             CourseLiveSettings.State state = settings(item);
+            if (state == null) return;
             rememberClick(item, number(info, "getAlarmTime"));
             if (suppressed(item)) {
                 if (isStillPublished((int) id, copy)) manager().cancel(TAG, (int) id);
@@ -355,6 +361,8 @@ final class CourseLiveCoordinator {
 
     static Notification retainImmediately(Object info, Notification notification) {
         CourseOccurrence item = find(number(info, "getTargetId"), number(info, "getBeginTime"));
+        if (item == null || notification == null || notification.extras.containsKey("lspx.course.local")
+                && notification.extras.getBoolean("lspx.course.local") != CalendarBackend.LOCAL.equals(item.backend)) return notification;
         CourseLiveSettings.State state = settings(item);
         boolean windowActive = keepVisible(item, System.currentTimeMillis());
         if (notification != null && state != null && (state.retainOnClick || windowActive))
@@ -556,6 +564,7 @@ final class CourseLiveCoordinator {
         if (!nativeReminderWaiting && HostTablePage.loadInFlight()) {
             work.removeCallbacks(RELOAD); work.postDelayed(RELOAD, 500); return;
         }
+        work.removeCallbacks(RELOAD);
         try {
             if (HostTableData.currentTableId(app) <= 0) { clear(); return; }
             accept(HostTableData.load(app));
@@ -656,7 +665,7 @@ final class CourseLiveCoordinator {
                 CourseOccurrence item = new CourseOccurrence(data.backendAuthority, current.identity, data.calendarId,
                         eventId, start, end, start - (hasReminder ? reminderMinutes * 60000L : 0),
                         course.name, course.room, course.teacher, eventZone.getId(),
-                        current.astraEnabled && current.showProgress && table != null
+                        (current.astraEnabled || current.enabled && !CourseLiveHooks.hasSeedling()) && current.showProgress && table != null
                                 ? CourseBreaks.fromTable(start, end, eventZone, course.startNode, course.endNode, table.periodStart, table.periodEnd)
                                 : CourseBreaks.NONE);
                 next.put(item.key, item);
@@ -732,7 +741,7 @@ final class CourseLiveCoordinator {
                 Bundle status = state.showDndButton && now < item.end ? CourseDndClient.status(app, item.key) : Bundle.EMPTY;
                 boolean active = CourseDndClient.active(status);
                 record.dndReserved = status.getBoolean("reserved");
-                String fingerprint = item.timing(now) + ":" + state.showProgress + ":" + state.showDndButton
+                String fingerprint = notificationTiming(item, state, now) + ":" + state.showProgress + ":" + state.showDndButton
                         + ":" + (state.retainOnClick || keepVisible(item, now)) + ":" + active + ":" + state.retainMinutes
                         + ":" + item.title + ":" + item.room + ":" + item.teacher + ":" + item.start + ":" + item.end + ":" + record.dndReserved;
                 if (fingerprint.equals(record.last)) continue;
@@ -761,6 +770,7 @@ final class CourseLiveCoordinator {
     }
 
     private static long reconcileWindow(long now) {
+        if (!CourseLiveHooks.canSendWindowCard()) return Long.MAX_VALUE;
         long next = Long.MAX_VALUE, elapsed = android.os.SystemClock.elapsedRealtime();
         java.util.Set<String> active = new java.util.HashSet<>();
         if (settings != null && settings.keepDuringCourse) for (CourseOccurrence item : occurrences.values()) {
@@ -783,7 +793,7 @@ final class CourseLiveCoordinator {
 
     static boolean astraOwnsCapsule(CourseOccurrence item) {
         CourseLiveSettings.State state = settings(item);
-        return state != null && state.astraEnabled && CourseSeedlingRouting.available && !nativeFallback.contains(item.key);
+        return state != null && state.astraEnabled && CourseLiveHooks.islandSupported() && !nativeFallback.contains(item.key);
     }
 
     // Only an explicit dismissal ends this lesson. An unsubscribe is also sent when a
@@ -794,7 +804,7 @@ final class CourseLiveCoordinator {
 
     static boolean independentIsland(String key, boolean atSubscription) {
         CourseLiveSettings.State state = settings(find(key));
-        return state != null ? state.astraEnabled && CourseSeedlingRouting.available
+        return state != null ? state.astraEnabled && CourseLiveHooks.islandSupported()
                 : atSubscription || journal != null && journal.contains(ASTRA + key);
     }
 
@@ -814,13 +824,14 @@ final class CourseLiveCoordinator {
         for (var r : CourseLiveSeedlingState.notificationReceipts()) receipts.add(r.key());
         var eligible = new java.util.HashSet<String>();
         long next = Long.MAX_VALUE;
-        boolean allowed = settings != null && settings.astraEnabled && CourseSeedlingRouting.available
+        boolean allowed = settings != null && settings.astraEnabled && CourseLiveHooks.islandSupported()
                 && CourseWindowPublisher.notificationsAllowed(app);
         for (CourseOccurrence item : occurrences.values()) {
             CourseLiveSettings.State state = settings(item);
             if (!allowed || state == null || isDismissed(item)) continue;
             if (CourseReminderWindow.configured(item) && now < item.reminderAt) next = Math.min(next, item.reminderAt);
-            if (!CourseIslandWindow.eligible(item, now, state.retainMinutes, receipts.contains(item.key), false)) continue;
+            boolean receipt = receipts.contains(item.key) || !CourseLiveHooks.hasSeedling() && posted.containsKey(item.key);
+            if (!CourseIslandWindow.eligible(item, now, state.retainMinutes, receipt, false)) continue;
             eligible.add(item.key);
             long expires = item.expiresAt(state.retainMinutes);
             next = Math.min(next, expires);
@@ -877,20 +888,39 @@ final class CourseLiveCoordinator {
         return next;
     }
 
+    private static String notificationTiming(CourseOccurrence item, CourseLiveSettings.State state, long now) {
+        return !CourseLiveHooks.hasSeedling() && state.showProgress
+                ? item.breaks.timing(item.start, item.end, now) : item.timing(now);
+    }
+
     private static Notification decorate(Posted record, CourseOccurrence item, CourseLiveSettings.State state,
                                          boolean dndActive, long now) {
         Notification original = record.original;
         Notification.Builder builder = Notification.Builder.recoverBuilder(app, original);
         builder.setAutoCancel(!(state.retainOnClick || keepVisible(item, now))).setOnlyAlertOnce(true)
                 .setTimeoutAfter(Math.max(1, item.expiresAt(state.retainMinutes) - now));
-        builder.setContentTitle(item.title).setContentText(item.timing(now));
+        builder.setContentTitle(item.title).setContentText(notificationTiming(item, state, now));
         String details = android.text.format.DateFormat.format("HH:mm", item.start) + "–"
                 + android.text.format.DateFormat.format("HH:mm", item.end)
                 + (item.room.isEmpty() ? "" : " · " + item.room) + (item.teacher.isEmpty() ? "" : " · " + item.teacher);
         builder.setSubText(details + (dndActive ? " · 免打扰已开启" : ""));
         builder.setStyle(null);
-        // Only SystemUI draws course progress, inside the original Seedling row.
         builder.setProgress(0, 0, false);
+        // Calendar 16 has no Seedling row. Update its existing alert in place; never
+        // create a second notification. Calendar 17 continues to use its own template.
+        if (!CourseLiveHooks.hasSeedling() && state.showProgress && now >= item.start) {
+            int value = Math.round(10000 * item.breaks.fraction(item.start, item.end, now));
+            if (Build.VERSION.SDK_INT >= 36) {
+                Notification.ProgressStyle style = new Notification.ProgressStyle()
+                        .addProgressSegment(new Notification.ProgressStyle.Segment(10000)).setProgress(value);
+                if (item.breaks.staged()) {
+                    int count = item.breaks.gaps().size() + 1;
+                    for (int i = 1; i < count; i++)
+                        style.addProgressPoint(new Notification.ProgressStyle.Point(Math.round(10000f * i / count)));
+                }
+                builder.setStyle(style);
+            } else builder.setProgress(10000, value, false);
+        }
         List<Notification.Action> actions = new ArrayList<>();
         if (original.actions != null) for (Notification.Action action : original.actions)
             if (!action.getExtras().getBoolean("lspx.live.dnd")) actions.add(action);
@@ -920,7 +950,11 @@ final class CourseLiveCoordinator {
     }
 
     private static Notification restore(Notification original) {
-        if (!original.extras.containsKey(KEY)) return original;
+        if (!original.extras.containsKey(KEY)) {
+            Notification restored = original.clone();
+            restored.flags |= Notification.FLAG_ONLY_ALERT_ONCE;
+            return restored;
+        }
         Notification.Builder builder = Notification.Builder.recoverBuilder(app, original).setStyle(null)
                 .setAutoCancel(true).setProgress(0, 0, false).setTimeoutAfter(0).setOnlyAlertOnce(true);
         builder.setContentText(original.extras.getCharSequence("lspx.live.baseText"));
@@ -976,8 +1010,14 @@ final class CourseLiveCoordinator {
                 if (item.end > now) boundary = Math.min(boundary, item.end);
                 nextCard = Math.min(nextCard, boundary);
             }
-            if (posted.containsKey(item.key) && item.expiresAt(state.retainMinutes) > now)
+            if (posted.containsKey(item.key) && item.expiresAt(state.retainMinutes) > now) {
                 next = Math.min(next, item.expiresAt(state.retainMinutes));
+                if (!CourseLiveHooks.hasSeedling() && state.enabled && now < item.end) {
+                    long boundary = CourseOccurrence.nextIslandUpdate(item.start, item.end,
+                            item.expiresAt(state.retainMinutes), now, false);
+                    nextCard = Math.min(nextCard, Math.min(boundary, item.breaks.nextChange(now)));
+                }
+            }
         }
         work.removeCallbacks(CARD_TICK);
         if (settings == null || !(settings.enabled || settings.astraEnabled || settings.keepDuringCourse)) next = 0;

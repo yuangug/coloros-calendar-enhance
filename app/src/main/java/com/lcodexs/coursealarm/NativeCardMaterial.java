@@ -18,6 +18,12 @@ final class NativeCardMaterial {
     private float radius;
     private int configuration, width=-1, height=-1;
     private boolean attached;
+    static boolean supported(ClassLoader loader) {
+        return Ref.cls(loader, "com.coui.appcompat.COUIMaterialStateManager") != null
+                && Ref.cls(loader, "com.coui.appcompat.OnMaterialStateChangeListener") != null
+                && Ref.methodOf(Ref.cls(loader, "com.coui.appcompat.COUIMaterialEffect"), "isMaterialVersion") != null
+                && CouiPanelCompat.nativeVersion(loader);
+    }
     NativeCardMaterial(View view) throws Exception {
         this(view, null);
     }

@@ -1,4 +1,4 @@
-"""Compile and run pure course occurrence tests in a temporary output directory."""
+"""Compile and run course occurrence and native delivery checks in a temporary directory."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -19,8 +19,10 @@ def main():
                         str(production / "CourseOccurrence.java"), str(production / "CourseBreaks.java"), str(production / "CourseAstraStyle.java"),
                         str(production / "CourseReminderWindow.java"),
                         str(production / "CourseIslandWindow.java"),
-                        str(test)], check=True)
+                        str(production / "CourseSeedlingOptions.java"),
+                        str(test), str(test.with_name("CourseSeedlingOptionsCheck.java"))], check=True)
         subprocess.run([str(java), "-cp", output, "com.lcodexs.coursealarm.CourseOccurrenceCheck"], check=True)
+        subprocess.run([str(java), "-cp", output, "com.lcodexs.coursealarm.CourseSeedlingOptionsCheck"], check=True)
 
 
 if __name__ == "__main__":

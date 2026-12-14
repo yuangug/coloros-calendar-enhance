@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -40,7 +41,7 @@ final class HostTablePage {
     static final String TAG_BG = "lspx_table_page_bg";
     static final String TAG_SCRIM = "lspx_table_page_scrim";
 
-    private static Page page;
+    private static volatile Page page;
     private static final java.util.concurrent.ThreadPoolExecutor LOADER = new java.util.concurrent.ThreadPoolExecutor(
             1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>(),
             r -> new Thread(r, "lspx-table-load"));
@@ -63,31 +64,30 @@ final class HostTablePage {
         return page == null ? null : page.surface;
     }
     static View headerView() { return page == null ? null : page.head; }
+    static boolean celebrating() { return showing() && page.fireworks != null; }
+    static boolean cancelMoreClick(android.view.MotionEvent event) {
+        return showing() && page.hold.handle(event);
+    }
 
     // ── 显示 / 隐藏 ─────────────────────────────────────────────────────────
-
-    /** Prepare data without building an invisible pager on the UI thread. */
-    static void prepare(Activity a) {
-        if (a == null || a.isFinishing() || a.isDestroyed()) return;
-        if (page != null && page.act == a) return;
-        if (page != null) detach();
-        page = new Page(a);
-        page.observe();
-        page.reload();
-    }
 
     static void destroy(Activity a) {
         if (page != null && page.act == a) detach();
     }
 
     static void show(Activity a) {
-        if (a == null) return;
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
         ViewGroup host = container(a);
         if (host == null) {
             Logx.w(T, "tablepage: fragment_container 未找到");
             return;
         }
-        prepare(a);
+        // Only an actual course entry needs these observers and a table read.
+        if (page == null || page.act != a) {
+            if (page != null) detach();
+            page = new Page(a);
+            page.observe();
+        }
         Page p = page;
         if (p.firstShowAt == 0) p.firstShowAt = android.os.SystemClock.uptimeMillis();
         boolean reused = p.root != null;
@@ -121,6 +121,12 @@ final class HostTablePage {
         CourseDragController.cancelActive(p.act);
         p.rememberWeek();
         p.visible = false;
+        p.ui.removeCallbacks(p.refreshData);
+        p.refreshScheduled = false;
+        if (p.loading) {
+            p.cancelLoad();
+            p.dirty = true;
+        }
         p.stopWeekAction();
         p.root.animate().cancel();
         p.root.setVisibility(View.GONE);
@@ -131,8 +137,9 @@ final class HostTablePage {
         Page old = page;
         page = null;
         if (old == null) return;
-        TableViewBridge.release(old.act);
         old.visible = false;
+        old.stopWeekAction();
+        TableViewBridge.release(old.act);
         old.generation++;
         old.cancelLoad();
         old.ui.removeCallbacksAndMessages(null);
@@ -221,13 +228,13 @@ final class HostTablePage {
     }
 
     static void showWeekPicker(View anchor) {
-        if (!showing()) return;
+        if (!showing() || page.play != null) return;
         page.weekPicker(anchor);
     }
 
     /** 宿主课表里点左上角「第 N 周 ▾」→ 走同一个周次面板 */
     static void showWeekSheet() {
-        if (!showing()) return;
+        if (!showing() || page.play != null) return;
         page.weekPicker(null);
     }
 
@@ -236,8 +243,8 @@ final class HostTablePage {
         return page == null ? null : page.data;
     }
 
-    /** Main-thread startup coordination: the live activity worker must not duplicate a page read. */
-    static boolean loadInFlight() { return page != null && page.loading; }
+    /** Also read by the live activity worker. */
+    static boolean loadInFlight() { Page p = page; return p != null && p.loading; }
 
     /**
      * 用户此刻看的是哪一周（0 起）：选过周次就用那一周，否则跟随「本周」。
@@ -256,7 +263,7 @@ final class HostTablePage {
     }
 
     static void showMenu(View anchor) {
-        if (!showing()) return;
+        if (!showing() || page.play != null) return;
         page.menu(anchor);
     }
 
@@ -279,7 +286,13 @@ final class HostTablePage {
         FrameLayout root;
         FrameLayout surface;
         FrameLayout content;
-        WeekFinishButton weekButton;
+        LinearLayout actions;
+        int actionMask, actionWidth;
+        boolean weekOffered;
+        TermFireworks fireworks;
+        CoursePlay play;
+        final MoreButtonHold hold;
+        final Runnable celebrationBoundary = this::clockChanged;
         final WeekPageSelection selection = new WeekPageSelection();
         String tableIdentity;
         WeekFinishSchedule.Decision weekDecision;
@@ -292,7 +305,8 @@ final class HostTablePage {
         HostTableData data;
         List<Object> courses;
         int generation;
-        boolean visible, loading, dirty = true, needsBind;
+        volatile boolean loading;
+        boolean visible, dirty = true, needsBind;
         boolean refreshScheduled, loadFailed;
         int loadCount, bindCount;
         long lastLoadMs;
@@ -305,7 +319,7 @@ final class HostTablePage {
         final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
         final Runnable refreshData = () -> {
             refreshScheduled = false;
-            if ((visible || root == null) && dirty && page == this) reload();
+            if (visible && dirty && page == this) reload();
         };
         final android.database.ContentObserver observer = new android.database.ContentObserver(ui) {
             @Override public void onChange(boolean selfChange) { markDirty(); }
@@ -340,6 +354,7 @@ final class HostTablePage {
         Page(Activity a) {
             this.act = a;
             this.host = a.getClassLoader();
+            hold = new MoreButtonHold(a, this::beginPlay);
             selectedId = HostTableData.currentTableId(a);
         }
 
@@ -376,9 +391,9 @@ final class HostTablePage {
 
         private void scheduleRefresh() {
             // A notification burst must not keep pushing the first read into the future.
-            if (!loading && !refreshScheduled && dirty && (visible || root == null)) {
+            if (!loading && !refreshScheduled && dirty && visible) {
                 refreshScheduled = true;
-                ui.postDelayed(refreshData, visible ? 100 : 300);
+                ui.postDelayed(refreshData, 100);
             }
         }
 
@@ -410,21 +425,109 @@ final class HostTablePage {
             return selection.target(follow, data.weekCount);
         }
 
+        private boolean beginPlay() {
+            if (play != null || !onScreen() || dirty || loading || loadFailed || data == null ||
+                    pagerView == null || !pagerView.isShown() || needsBind ||
+                    data.sourceTableId != HostTableData.currentTableId(act)) return false;
+            Object scrolling = Ref.callName(pager, "getScrollState");
+            if (scrolling instanceof Number n && n.intValue() != 0) return false;
+            CourseDragController.cancelActive(act);
+            play = CourseSurfaceRenderer.beginPlay(act, surface, this::playEnded);
+            if (play == null) return false;
+            refreshActions();
+            return true;
+        }
+
+        private void playEnded() {
+            play = null;
+            refreshActions();
+        }
+
+        private void stopPlay() {
+            hold.cancel();
+            if (play != null) play.close();
+        }
+
         private void showWeekButton(boolean show) {
-            if (root == null || show == (weekButton != null)) return;
-            if (!show) {
-                root.removeView(weekButton);
-                weekButton = null;
-                return;
+            weekOffered = show;
+            refreshActions();
+        }
+
+        private void refreshActions() {
+            if (root == null) return;
+            int mask = !onScreen() ? 0 : (play != null ? 2 : weekOffered ? 1 : 0) | (fireworks != null ? 4 : 0);
+            if (mask == actionMask && root.getWidth() == actionWidth) return;
+            actionMask = mask;
+            actionWidth = root.getWidth();
+            if (actions != null) { root.removeView(actions); actions = null; }
+            if (mask == 0) return;
+            actions = new LinearLayout(act);
+            actions.setClipChildren(false);
+            String[] labels = new String[Integer.bitCount(mask)];
+            int i = 0;
+            if ((mask&4)!=0) labels[i++] = "结束烟花";
+            if ((mask&2)!=0) labels[i++] = "恢复正常";
+            if ((mask&1)!=0) labels[i] = WeekFinishButton.LABEL;
+            for (String label : labels) {
+                LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(-2,-1);
+                if (actions.getChildCount()>0) item.setMarginStart(dp(6));
+                actions.addView(new WeekFinishButton(act, label, () -> runAction(label)), item);
             }
-            weekButton = new WeekFinishButton(act, this::finishWeek);
+            actions.measure(0, View.MeasureSpec.makeMeasureSpec(dp(52), View.MeasureSpec.EXACTLY));
+            if (labels.length > 1 && actions.getMeasuredWidth()+dp(56)+head.getPaint().measureText(head.getText().toString()) > actionWidth) {
+                actions.removeAllViews();
+                actions.addView(new WeekFinishButton(act, "更多", () ->
+                        showMenuItems(actions, labels, new int[]{1,2}, id -> runAction(labels[id-1]), false)));
+            }
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, dp(52), Gravity.TOP | Gravity.END);
             lp.setMarginEnd(dp(16));
-            root.addView(weekButton, lp);
+            root.addView(actions, lp);
+        }
+
+        private void runAction(String label) {
+            if (page != this || !onScreen()) return;
+            if ("恢复正常".equals(label)) { if (play != null) play.restore(); }
+            else if ("结束烟花".equals(label)) {
+                if (fireworks == null) return;
+                TableSettings.preferences(act).edit().putLong(fireworks.key, WeekFinishSchedule.DISMISSED).apply();
+                stopFireworks();
+            } else if (play == null) finishWeek();
+        }
+
+        private void stopFireworks() {
+            ui.removeCallbacks(celebrationBoundary);
+            if (fireworks == null) return;
+            fireworks.stop();
+            surface.removeView(fireworks);
+            fireworks = null;
+            if(onScreen() && ThemeStore.type(act)==ThemeStore.TYPE_NONE) invalidateTree(content);
+            refreshActions();
+        }
+
+        private void updateCelebration(WeekFinishSchedule schedule, long now) {
+            ui.removeCallbacks(celebrationBoundary);
+            if (schedule == null || tableIdentity == null || !onScreen()) { stopFireworks(); return; }
+            String key = TableSettings.celebrationKey(tableIdentity, schedule.termDay());
+            android.content.SharedPreferences prefs = TableSettings.preferences(act);
+            var state = schedule.celebration(now, prefs.getLong(key,0));
+            if (fireworks != null && (!key.equals(fireworks.key) || !state.visible())) stopFireworks();
+            if (state.nextCheck() > now) ui.postDelayed(celebrationBoundary, state.nextCheck()-now);
+            if (!state.visible() || fireworks != null) return;
+            fireworks = new TermFireworks(act,key,state.premiere(), () -> {
+                if (!state.premiere() || fireworks == null || !fireworks.key.equals(key)) return;
+                long start = System.currentTimeMillis();
+                prefs.edit().putLong(key,start).apply();
+                ui.postDelayed(celebrationBoundary, WeekFinishSchedule.CELEBRATION_MS);
+            });
+            surface.addView(fireworks, surface.indexOfChild(head), new FrameLayout.LayoutParams(-1,-1));
+            if(ThemeStore.type(act)==ThemeStore.TYPE_NONE) invalidateTree(content);
+            refreshActions();
         }
 
         private void stopWeekAction() {
             ui.removeCallbacks(weekBoundary);
+            stopPlay();
+            stopFireworks();
             showWeekButton(false);
         }
 
@@ -447,7 +550,7 @@ final class HostTablePage {
         private void updateFinishWeek() {
             ui.removeCallbacks(weekBoundary);
             if (dirty || loading || loadFailed || data == null || data.sourceTableId != selectedId) {
-                showWeekButton(false);
+                stopWeekAction();
                 return; // A provider change or failed read is not evidence of a free week.
             }
             int actual = rememberWeek();
@@ -465,6 +568,7 @@ final class HostTablePage {
                 if (onScreen() && weekDecision.nextCheck() > now)
                     ui.postDelayed(weekBoundary, Math.max(1L, weekDecision.nextCheck() - now));
             }
+            updateCelebration(schedule, System.currentTimeMillis());
             if (onScreen()) preferFinishedOnEntry = false;
             if (actual >= 0 && targetIndex() != actual) needsBind = true;
             showWeekButton(visible && weekDecision != null && weekDecision.offer(actual));
@@ -487,8 +591,21 @@ final class HostTablePage {
                     super.onWindowVisibilityChanged(visibility);
                     if (visibility != View.VISIBLE) {
                         preferFinishedOnEntry = true;
-                        ui.removeCallbacks(weekBoundary);
+                        stopWeekAction();
                     } else if (visible) ui.post(weekBoundary);
+                }
+                @Override public void onWindowFocusChanged(boolean focused) {
+                    super.onWindowFocusChanged(focused);
+                    if (!focused) hold.cancel();
+                }
+                @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+                    super.onSizeChanged(w,h,oldW,oldH);
+                    if (oldW != 0) stopPlay();
+                    if (visible && actionMask != 0) post(Page.this::refreshActions);
+                }
+                @Override public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+                    if (play != null && ev.getY() >= head.getBottom()) return true;
+                    return super.dispatchTouchEvent(ev);
                 }
             };
             root.setTag(TAG_VIEW);
@@ -563,6 +680,7 @@ final class HostTablePage {
 
         void applyTheme() {
             if (root == null) return;
+            stopPlay();
             themeKey = ThemeBg.signature(act);
             // 清掉旧层（背景层 + 遮罩层都挂在 root 上，和 pager 做兄弟，保证在课表之下）
             for (String tag : new String[]{TAG_BG, TAG_SCRIM}) {
@@ -611,17 +729,19 @@ final class HostTablePage {
         // ── 数据 ───────────────────────────────────────────────────────────
 
         void reload() {
-            if (loading) return;
+            if (loading || !visible || page != this) return;
             ui.removeCallbacks(refreshData);
             refreshScheduled = false;
             loading = true;
             dirty = false;
             loadFailed = false;
             loadCount++;
-            if (empty != null) empty.setText("正在读取课表…");
+            if (pager == null) showEmpty("正在读取课表…");
             LoadTask task = new LoadTask();
             activeLoad = task;
             ui.postDelayed(task.timeout, 10_000);
+            // Also cover a loader stuck before acquiring the provider (or decoding the response).
+            ui.postDelayed(task.deadline, 25_000);
             try { task.future = LOADER.submit(task); }
             catch (Throwable error) { finishLoad(task, null, null, error); }
         }
@@ -642,6 +762,11 @@ final class HostTablePage {
                 if (empty != null && empty.getVisibility() == View.VISIBLE)
                     empty.setText("课表读取较慢，点这里重试");
                 Logx.w(T, "slow table read phase=" + phase);
+            };
+            final Runnable deadline = () -> {
+                if (activeLoad != this) return;
+                cancelWork();
+                finishLoad(this, null, null, new java.util.concurrent.TimeoutException("日历读取超时: " + phase));
             };
 
             void cancelWork() {
@@ -684,6 +809,7 @@ final class HostTablePage {
             loading = false;
             if (old != null) {
                 ui.removeCallbacks(old.timeout);
+                ui.removeCallbacks(old.deadline);
                 old.cancelWork();
             }
         }
@@ -693,6 +819,7 @@ final class HostTablePage {
             activeLoad = null;
             loading = false;
             ui.removeCallbacks(task.timeout);
+            ui.removeCallbacks(task.deadline);
             lastLoadMs = android.os.SystemClock.elapsedRealtime() - task.started;
             if (firstLoadMs == 0) firstLoadMs = lastLoadMs;
             maxLoadMs = Math.max(maxLoadMs, lastLoadMs);
@@ -710,7 +837,8 @@ final class HostTablePage {
                 dirty = false;
                 Logx.e(T, "tablepage: read failed after " + lastLoadMs + "ms", error);
                 if (empty != null && (pager == null || data == null || data.sourceTableId != current))
-                    showEmpty("课表读取失败\n点这里重试");
+                    showEmpty(error instanceof java.util.concurrent.TimeoutException
+                            ? "日历读取超时\n点这里重试" : "课表读取失败\n点这里重试");
                 else if (visible) CurriculumIo.toast(act, "课表刷新失败，请稍后重试");
                 return;
             }
@@ -737,6 +865,7 @@ final class HostTablePage {
         }
 
         private void bind(HostTableData d, List<Object> courses) {
+            stopPlay();
             bindCount++;
             needsBind = false;
             boundDay = dayKey();
@@ -822,6 +951,7 @@ final class HostTablePage {
         private Object adapter;
 
         private void showEmpty(String text) {
+            stopFireworks();
             showWeekButton(false);
             empty.setText(text);
             empty.setVisibility(View.VISIBLE);
@@ -840,6 +970,7 @@ final class HostTablePage {
         }
 
         void selectWeek(int index) {
+            stopPlay();
             int actual = rememberWeek();
             preferFinishedOnEntry = false;
             selection.choose(index);
@@ -987,16 +1118,21 @@ final class HostTablePage {
         private Object menuWindow;
 
         void menu(View anchor) {
+            showMenuItems(anchor, TITLES, MENU_IDS, this::onMenuPick, true);
+        }
+
+        private void showMenuItems(View anchor, String[] labels, int[] ids,
+                                   java.util.function.IntConsumer pick, boolean tableMenu) {
             try {
                 Class<?> winCls = Ref.clsStrict(host, "com.coui.appcompat.poplist.COUIPopupListWindow");
                 Class<?> itemCls = Ref.clsStrict(host, "com.coui.appcompat.poplist.PopupListItem");
                 Object win = winCls.getConstructor(Context.class).newInstance(act);
                 java.util.List<Object> items = new java.util.ArrayList<>();
-                java.util.List<String> titles = java.util.Arrays.asList(TITLES);
+                java.util.List<String> titles = java.util.Arrays.asList(labels);
                 for (int i = 0; i < titles.size(); i++) {
                     // 照宿主的写法用 Builder（裸构造器缺 itemType/groupId，show() 会抛）
                     Object b = menuBuilder(itemCls);
-                    Ref.callName(b, "setId", MENU_IDS[i]);
+                    Ref.callName(b, "setId", ids[i]);
                     Ref.callName(b, "setTitle", titles.get(i));
                     Ref.callName(b, "setGroupId", 1);
                     items.add(Ref.callName(b, "build"));
@@ -1008,22 +1144,37 @@ final class HostTablePage {
                         android.widget.AdapterView.OnItemClickListener.class);
                 if (set != null) {
                     set.invoke(win, (android.widget.AdapterView.OnItemClickListener)
-                            (parent, view, position, id) -> { if (position >= 0 && position < MENU_IDS.length) onMenuPick(MENU_IDS[position]); });
+                            (parent, view, position, id) -> {
+                                if (position >= 0 && position < ids.length) {
+                                    if (!tableMenu) Ref.callName(win, "dismiss");
+                                    pick.accept(ids[position]);
+                                }
+                            });
                 }
-                Ref.callName(win, "setOnItemLongClickListener",
-                        (android.widget.AdapterView.OnItemLongClickListener) (parent, view, position, id) -> {
+                android.widget.AdapterView.OnItemLongClickListener longClick =
+                        (parent, view, position, id) -> {
                             if (position < 0 || position >= MENU_IDS.length || MENU_IDS[position] != MENU_TABLE_SETTINGS)
                                 return false;
                             Ref.callName(win, "dismiss");
                             TableSettingsPage.open(act, true);
                             return true;
-                        });
+                        };
+                java.lang.reflect.Method longSetter = Ref.methodOf(winCls, "setOnItemLongClickListener",
+                        android.widget.AdapterView.OnItemLongClickListener.class);
+                if (tableMenu && longSetter != null) Ref.call(win, longSetter, longClick);
                 menuWindow = win;   // 持住引用，弹窗被 GC 会直接消失
                 Ref.callName(win, "show", anchor);
+                // Older COUI exposes only the main ListView, not a long-click setter on the popup.
+                if (tableMenu && longSetter == null && Ref.callAny(win, "getMainMenuListView", "getListView")
+                        instanceof android.widget.ListView main) main.setOnItemLongClickListener(longClick);
+                if (ThemeStore.style(act) == ThemeStore.STYLE_NINGGUANG && Build.VERSION.SDK_INT >= 33
+                        && Ref.field(win, "mMainMenuWrapper") instanceof View wrapper) {
+                    CouiPanelCompat.installPopupFallback(act, wrapper);
+                }
                 Logx.i(T, "tablepage: COUI 菜单 shown (" + items.size() + " items)");
             } catch (Throwable t) {
                 Logx.w(T, "COUI 弹窗不可用，退回系统 PopupMenu: " + t + " cause=" + t.getCause());
-                fallbackMenu(anchor);
+                fallbackMenu(anchor, labels, ids, pick);
             }
         }
 
@@ -1037,12 +1188,11 @@ final class HostTablePage {
             return builderCls.getConstructor().newInstance();
         }
 
-        private void fallbackMenu(View anchor) {
+        private void fallbackMenu(View anchor, String[] titles, int[] ids, java.util.function.IntConsumer pick) {
             PopupMenu pm = new PopupMenu(act, anchor);
-            String[] titles = TITLES;
-            for (int i = 0; i < titles.length; i++) pm.getMenu().add(0, MENU_IDS[i], i, titles[i]);
+            for (int i = 0; i < titles.length; i++) pm.getMenu().add(0, ids[i], i, titles[i]);
             pm.setOnMenuItemClickListener(item -> {
-                onMenuPick(item.getItemId());
+                pick.accept(item.getItemId());
                 return true;
             });
             pm.show();

@@ -64,7 +64,7 @@ final class HostSheet {
                 return false;
             }
             Ref.callName(dlg, "setCancelable", Boolean.TRUE);
-            Ref.callName(dlg, "setContentView", content(a, host, dlg, title, items, cb));
+            CouiPanelCompat.setContent(a, (android.app.Dialog) dlg, content(a, host, dlg, title, items, cb));
             // 和宿主 dialog_create_course 一样的处理：不要拖拽条、不要面板把手
             Ref.callName(Ref.callName(dlg, "getBehavior"), "setDraggable", Boolean.FALSE);
             Object dll = Ref.callName(dlg, "getDragableLinearLayout");
@@ -105,7 +105,6 @@ final class HostSheet {
     private static View content(Activity a, ClassLoader host, Object dlg, String title,
                                 List<String> items, OnPick cb) {
         final boolean night = isNight(a);
-        int card = color(a, "white", night ? 0xFF1C1C1E : 0xFFFFFFFF);
         int titleColor = color(a, "color_create_dialog_course_title", night ? 0xFFEDEDED : 0xFF1A1A1A);
         int itemColor = color(a, "color_course_type_info", night ? 0xFFD0D3D9 : 0xFF3A3F47);
         int divider = night ? 0xFF2C2F35 : 0xFFF0F1F4;
@@ -113,7 +112,6 @@ final class HostSheet {
 
         LinearLayout root = new LinearLayout(a);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(card);
         int padH = dim(a, "dp_16", 16);
         int padTop = dim(a, "dp_12", 12);
         int padBottom = dim(a, "dp_24", 24);

@@ -7,6 +7,7 @@ import android.content.DialogInterface;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.*;
@@ -118,8 +119,13 @@ final class RescheduleNativeUi {
     LinearLayout card() {
         LinearLayout card = column();
         int resource = id("drawable", "bg_shape_white_round_20");
-        if (resource == 0) throw new IllegalStateException("宿主卡片样式不可用");
-        card.setBackground(context.getDrawable(resource)); card.setClipToOutline(true);
+        if (resource == 0) resource = id("drawable", "bg_shape_white_round_16");
+        if (resource != 0) card.setBackground(context.getDrawable(resource));
+        else {
+            GradientDrawable shape = new GradientDrawable();
+            shape.setColor(surface); shape.setCornerRadius(dp(16)); card.setBackground(shape);
+        }
+        card.setClipToOutline(true);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.setMargins(space(16), space(8), space(16), space(8)); card.setLayoutParams(lp); return card;
     }
@@ -171,20 +177,14 @@ final class RescheduleNativeUi {
     Dialog sheet(String title, LinearLayout content, String save, Runnable confirm, Runnable dismissed) throws Exception {
         return sheet(title, content, save, confirm, dismissed, false);
     }
-    Dialog sheet(String title, LinearLayout content, String save, Runnable confirm, Runnable dismissed, boolean material) throws Exception {
+    Dialog sheet(String title, LinearLayout content, String save, Runnable confirm, Runnable dismissed, boolean formInsets) throws Exception {
         Class<?> cls = Class.forName("com.coui.appcompat.panel.COUIBottomSheetDialog", false, activity.getClassLoader());
         int style = id("style", "COUIFitContentBottomSheetDialog");
         Dialog dialog = (Dialog) cls.getConstructor(Context.class, int.class).newInstance(context, style);
         LinearLayout root = column();
-        if (!material) root.setBackgroundColor(surface);
-        else {
-            // The panel owns its rounded geometry, shadow, blur lifecycle and IME
-            // handling. A bottom-bar material on the content produces an ellipse.
-            call(dialog, "setBackgroundBlur", true, false);
-            root.setPadding(0, 0, 0, space(16));
-        }
+        if (formInsets) root.setPadding(0, 0, 0, space(16));
         View header = nativeView("toolbar.COUIToolbar");
-        if (material) header.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        header.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         call(header, "setTitle", title); call(header, "setTitleTextAppearance", context, id("style", "textAppearanceSecondTitle"));
         int icon = id("drawable", "icon_cloose");
         if (icon == 0) throw new IllegalStateException("宿主关闭图标不可用");
@@ -197,18 +197,20 @@ final class RescheduleNativeUi {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dim("coui_dialog_button_height", 44)); lp.setMargins(space(24), space(8), space(24), space(20));
             root.addView(button, lp);
         }
-        dialog.setContentView(root); dialog.setCanceledOnTouchOutside(true); dialog.setOnDismissListener(d -> dismissed.run());
-        if (material && dialog.getWindow() != null)
+        CouiPanelCompat.setContent(activity, dialog, root);
+        dialog.setCanceledOnTouchOutside(true); dialog.setOnDismissListener(d -> dismissed.run());
+        if (formInsets && dialog.getWindow() != null)
             dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
-        Object behavior = call(dialog, "getBehavior");
-        try { call(behavior, "setDraggable", false); } catch (Exception ignored) { }
-        Object chrome = call(dialog, "getDragableLinearLayout");
+        Object behavior = Ref.call(dialog, Ref.methodOf(cls, "getBehavior"));
+        if (behavior != null) Ref.call(behavior, Ref.methodOf(behavior.getClass(), "setDraggable", boolean.class), false);
+        Object chrome = Ref.call(dialog, Ref.methodOf(cls, "getDragableLinearLayout"));
         if (chrome != null) for (String part : new String[]{"getDragView", "getPanelBarView", "getDrawLayout"}) {
-            Object view = call(chrome, part); if (view instanceof View) ((View) view).setVisibility(View.GONE);
+            Object view = Ref.call(chrome, Ref.methodOf(chrome.getClass(), part));
+            if (view instanceof View) ((View) view).setVisibility(View.GONE);
         }
         try {
             dialog.show();
-            if (material && Build.VERSION.SDK_INT >= 30) {
+            if (formInsets && Build.VERSION.SDK_INT >= 30) {
                 // Account only for the system bar area which actually intersects
                 // this panel; COUI already supplies a margin on floating panels.
                 root.setOnApplyWindowInsetsListener((v, insets) -> {

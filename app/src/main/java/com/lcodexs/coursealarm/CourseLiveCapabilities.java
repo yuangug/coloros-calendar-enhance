@@ -38,6 +38,8 @@ final class CourseLiveCapabilities {
         StringBuilder value = new StringBuilder();
         value.append("通知栏：");
         if (!settings.enabled) value.append("已关闭");
+        else if (!CourseLiveHooks.hasSeedling()) value.append(notificationHook
+                ? "已开启课程提醒增强，当前日历无原生实时活动模板" : "未找到兼容的课程提醒入口");
         else if (scope == null || !scope.getBoolean("success")) value.append(scope != null && scope.getBoolean("known")
                 ? "已开启，等待系统界面作用域授权" : "已开启，暂未确认作用域状态");
         else {
@@ -55,7 +57,7 @@ final class CourseLiveCapabilities {
         }
         value.append("\n星河岛：");
         if (!settings.astraEnabled) value.append("已关闭");
-        else if (!CourseSeedlingRouting.available) value.append("课程卡片接管入口未就绪");
+        else if (!CourseLiveHooks.islandSupported()) value.append("课程卡片接管入口未就绪");
         else {
             String prefix = "astra_" + settings.identity + "_";
             String status = reports.getString(prefix + "status", "");
@@ -64,7 +66,7 @@ final class CourseLiveCapabilities {
             if ("active".equals(status) && expiry > now) value.append("已接管课程胶囊");
             else if ("connecting".equals(status) && now - reported < 120000L) value.append("正在连接星河岛");
             else if ("missing".equals(status) && now - reported < 600000L)
-                value.append("未检测到星河岛，保留日历原生胶囊");
+                value.append(CourseLiveHooks.hasSeedling() ? "未检测到星河岛，保留日历原生胶囊" : "未检测到星河岛");
             else if ("unavailable".equals(status) && now - reported < 600000L)
                 value.append("星河岛未接收课程卡片，将自动重试");
             else if ("ended".equals(status)) value.append("当前没有活动课程卡片");
@@ -74,11 +76,16 @@ final class CourseLiveCapabilities {
         if (CourseLiveSeedlingState.aodSubscribed(settings.identity)) value.append("系统息屏已订阅课程卡片");
         else if (settings.astraEnabled) value.append("星河岛可显示课程名，需在星流「显示规则」中开启锁屏显示和息屏显示");
         else value.append("当前未收到系统息屏订阅；已检查的三版日历模板未声明息屏入口");
-        if (settings.keepDuringCourse) value.append("\n持续显示：已开启，按本课表的课前提醒时间至下课");
+        if (settings.keepDuringCourse) value.append(CourseLiveHooks.canSendWindowCard()
+                ? "\n持续显示：已开启，按本课表的课前提醒时间至下课" : "\n持续显示：仅保留已送达的课程提醒，无法补发原生实时活动");
         return value.toString();
     }
 
     static String summary(Context context) {
+        if (!CourseLiveHooks.hasSeedling()) return "日历版本：" + version(context)
+                + "\n此版日历未内置课程实时活动模板。"
+                + (notificationHook ? "增强使用原课程通知，无需系统界面作用域。" : "未找到兼容的课程提醒入口。")
+                + "\n流体云：可单独启用星河岛增强，显示取决于星流授权和系统支持。";
         SharedPreferences reports = reports(context);
         String nativeStatus = switch (reports.getString("nativeReason", "")) {
             case "native_progress_and_action" -> "原生卡片已显示进度条及免打扰状态或操作";

@@ -1,13 +1,16 @@
 package com.lcodexs.coursealarm;
 
 import java.io.IOException;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -22,11 +25,53 @@ public final class InFlightReadsCheck {
         cancellationIsolation(true);
         cancellationIsolation(false);
         lastWaiterCancels();
+        deadlineIsPerCaller();
+        blockedProviderDoesNotAccumulateRetries();
         invalidationStartsFresh();
         failureDoesNotPoison();
         rejectedSubmissionDoesNotPoison();
         alreadyCancelledDoesNotRead();
         System.out.println("InFlightReadsCheck PASS " + checks + " assertions");
+    }
+
+    private static void deadlineIsPerCaller() throws Exception {
+        try (Harness h = new Harness()) {
+            CountDownLatch release = new CountDownLatch(1), started = new CountDownLatch(1);
+            AtomicInteger cancels = new AtomicInteger();
+            Future<Integer> slow = h.callers.submit(() -> h.reads.read("table", () -> {
+                started.countDown(); await(release); return 24;
+            }, cancels::incrementAndGet, () -> false));
+            await(started);
+            try {
+                h.reads.read("table", () -> 88, () -> {}, () -> false, 75);
+                throw new AssertionError("a follower waited beyond its own deadline");
+            } catch (TimeoutException expected) { checks++; }
+            release.countDown();
+            check(slow.get(1, TimeUnit.SECONDS) == 24 && cancels.get() == 0, "timeout disrupted the original caller");
+        }
+    }
+
+    private static void blockedProviderDoesNotAccumulateRetries() throws Exception {
+        CountDownLatch release = new CountDownLatch(1), cancelled = new CountDownLatch(1);
+        AtomicInteger queries = new AtomicInteger();
+        try (var worker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4));
+             var canceller = Executors.newSingleThreadExecutor()) {
+            var reads = new InFlightReads<String, Integer>(worker, canceller);
+            try {
+                for (int i = 0; i < 10; i++) {
+                    reads.invalidate();
+                    try {
+                        reads.read("table", () -> {
+                            queries.incrementAndGet(); await(release); return -1;
+                        }, cancelled::countDown, () -> false, i == 0 ? 200 : 30);
+                        throw new AssertionError("blocked provider reported success");
+                    } catch (TimeoutException expected) { checks++; }
+                }
+                await(cancelled);
+                check(queries.get() == 1 && worker.getQueue().isEmpty(), "stuck call multiplied or retries left queued work");
+            } finally { release.countDown(); }
+            check(reads.read("table", () -> 24, () -> {}, () -> false) == 24, "new read got a stale response");
+        }
     }
 
     private static void sharesOnlyPending() throws Exception {

@@ -15,15 +15,20 @@ import java.util.Objects;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /** A page snapshot: two provider queries, full host ORM entities, one frozen table identity. */
 final class HostTableData {
     private static final String T = CourseAlarmEntry.TAG;
-    private static final InFlightReads<ReadKey, HostTableData> READS = new InFlightReads<>(
-            Executors.newFixedThreadPool(2, task -> {
+    // Cancelling a Future does not release a running Binder transaction. Serialize physical
+    // snapshot reads so retries, changes and tab switches cannot multiply blocked calls.
+    private static final InFlightReads<Object, HostTableData> READS = new InFlightReads<>(
+            new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(4), task -> {
                 Thread thread = new Thread(task, "course-provider-read"); thread.setDaemon(true); return thread;
-            }), Executors.newCachedThreadPool(task -> {
+            }), Executors.newSingleThreadExecutor(task -> {
                 Thread thread = new Thread(task, "course-provider-cancel"); thread.setDaemon(true); return thread;
             }));
     private static final Set<String> observed = new HashSet<>();
@@ -80,19 +85,20 @@ final class HostTableData {
         cancel.throwIfCanceled();
         long selected = currentTableId(ctx);
         CalendarBackend backend = CalendarBackend.current(ctx);
+        Context owner = ctx instanceof android.app.Activity ? ctx.getApplicationContext() : ctx;
         HostTableData result;
-        if (observeChanges(ctx, backend)) {
-            CancellationSignal sharedCancel = new CancellationSignal();
-            ReadKey key = new ReadKey(ctx.getPackageName(), ctx.getApplicationInfo().uid, ctx.getClassLoader(),
-                    backend.authority, selected, ctx.getContentResolver().getClass());
-            try {
-                result = READS.read(key, () -> readWithProviderRetry(ctx, sharedCancel, selected, backend),
-                        sharedCancel::cancel, () -> cancel.isCanceled() || Thread.currentThread().isInterrupted());
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new android.os.OperationCanceledException();
-            } catch (CancellationException cancelled) { throw new android.os.OperationCanceledException(); }
-        } else result = readWithProviderRetry(ctx, cancel, selected, backend);
+        CancellationSignal sharedCancel = new CancellationSignal();
+        // A resolver without invalidation still gets the same concurrency and timeout limits.
+        Object key = observeChanges(owner, backend)
+                ? new ReadKey(owner.getPackageName(), owner.getApplicationInfo().uid, owner.getClassLoader(),
+                        backend.authority, selected, owner.getContentResolver().getClass()) : new Object();
+        try {
+            result = READS.read(key, () -> readWithProviderRetry(owner, sharedCancel, selected, backend),
+                    sharedCancel::cancel, () -> cancel.isCanceled() || Thread.currentThread().isInterrupted());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new android.os.OperationCanceledException();
+        } catch (CancellationException cancelled) { throw new android.os.OperationCanceledException(); }
         cancel.throwIfCanceled();
         backend.requireCurrent(ctx);
         if (selected != currentTableId(ctx)) throw new IllegalStateException("当前课表已切换，请重新读取");
@@ -129,6 +135,7 @@ final class HostTableData {
 
     private static HostTableData read(Context ctx, CancellationSignal cancel, long selected,
                                       CalendarBackend backend) throws Exception {
+        cancel.throwIfCanceled();
         long start = SystemClock.elapsedRealtime();
         HostTableData d = new HostTableData();
         d.sourceTableId = selected;
@@ -141,6 +148,7 @@ final class HostTableData {
             cancel.throwIfCanceled();
             d.readCalendar(client, backend, reader, cancel);
             metadata = SystemClock.elapsedRealtime();
+            cancel.throwIfCanceled();
             d.readCourses(client, backend, reader, cancel);
         }
         cancel.throwIfCanceled();

@@ -1,6 +1,9 @@
 package com.lcodexs.coursealarm;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.view.View;
+import io.github.libxposed.api.XposedModule;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -32,6 +35,28 @@ final class HostWeekSheet {
     private static final String TAG_SHEET = "lspx_week_select";
 
     private HostWeekSheet() {
+    }
+
+    static void install(XposedModule module, ClassLoader host) {
+        Class<?> panel = Ref.cls(host, CLS_PANEL);
+        Method initView = Ref.methodOf(panel, "initView", View.class);
+        if (initView == null || initView.getDeclaringClass() != panel || android.os.Build.VERSION.SDK_INT < 33) return;
+        module.hook(initView).setId("course_week_picker_material_content")
+                .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            Object result = chain.proceed();
+            Object fragment = chain.getThisObject();
+            Object root = Ref.callName(Ref.field(fragment, "binding"), "getRoot");
+            if (root instanceof View view) view.post(() -> {
+                if (!view.isAttachedToWindow()) return;
+                Object parent = Ref.callName(fragment, "getParentFragment");
+                if (!TAG_SHEET.equals(Ref.callName(parent, "getTag"))) return;
+                Object owner = Ref.callName(fragment, "getActivity");
+                Object window = Ref.callName(parent, "getDialog");
+                if (owner instanceof Activity a && window instanceof Dialog dialog && dialog.isShowing())
+                    CouiPanelCompat.installFallback(a, dialog, view);
+            });
+            return result;
+        });
     }
 
     static boolean show(Activity a, ClassLoader host, HostTableData d) {        if (a == null || host == null || d == null) return false;
@@ -101,7 +126,10 @@ final class HostWeekSheet {
             }
             Object sheet = sheetCls.getDeclaredConstructor().newInstance();
             Ref.callName(sheet, "setShowMaxHeigth", false);
-            Ref.callName(sheet, "setBlurBackground", true);
+            // This host Fragment also serves course details, whose theme owns
+            // the background. Only request the optional native decoration here.
+            Method blur = Ref.methodOf(sheetCls, "setBlurBackground", boolean.class);
+            if (blur != null && CouiPanelCompat.nativeVersion(host)) Ref.call(sheet, blur, true);
             Ref.callName(sheet, "setCanPullUp", false);
             Ref.callName(sheet, "setMainPanelFragment", panel);
 

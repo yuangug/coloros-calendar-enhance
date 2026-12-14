@@ -30,11 +30,14 @@ final class Hooks {
     // ── 日历进程 ──────────────────────────────────────────────────────────────
     private static void installCalendar(XposedModule module, ClassLoader host, Context app) {
         appCtx = app;
+        guardCalendarStartup(module);
         MutationHooks.install(module, host, app);
+        CourseAutoSyncHost.install(app);
         CourseRescheduleRepair.install(module, host);
         TableSettingsPage.install(module, host);
         CourseLiveHooks.install(module, host, app);
         CourseDetailMaterial.install(module, host);
+        HostWeekSheet.install(module, host);
         hookReminderPreferences(module, host);
         hookNightTick(module, host, app);
         hookCourseTableMenu(module, host);
@@ -56,6 +59,46 @@ final class Hooks {
             NightJob.observeTableSelection(app);
         } catch (Throwable t) {
             Logx.e(T, "ensureScheduled failed", t);
+        }
+    }
+
+    /**
+     * On ColorOS 17 the merged provider can be starting its own dependencies while Calendar
+     * fans out queries. Leave Binder threads available for callbacks until the first cursor.
+     * Only the calendar process's background reads participate; never intercept writes.
+     */
+    private static void guardCalendarStartup(XposedModule module) {
+        if (android.os.Build.VERSION.SDK_INT < 37
+                || !CourseAlarmEntry.PKG_CALENDAR.equals(android.app.Application.getProcessName())) return;
+        try {
+            Method query = android.content.ContentResolver.class.getMethod("query", android.net.Uri.class,
+                    String[].class, Bundle.class, android.os.CancellationSignal.class);
+            CalendarReadGate gate = new CalendarReadGate(4, 30_000, 3_000);
+            module.hook(query).setId("calendar_merged_startup_reads")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                        if (!(chain.getArg(0) instanceof android.net.Uri uri)
+                                || !CalendarBackend.MERGED.equals(uri.getAuthority())
+                                || !"content".equals(uri.getScheme())
+                                || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                                || android.os.Binder.getCallingPid() != android.os.Process.myPid()
+                                || Thread.currentThread().getName().startsWith("Binder:"))
+                            return chain.proceed();
+                        android.os.CancellationSignal signal = (android.os.CancellationSignal) chain.getArg(3);
+                        CalendarReadGate.Wave wave = gate.enter(signal == null ? null : signal::isCanceled);
+                        if (wave == null) return chain.proceed();
+                        Object result = null;
+                        try {
+                            result = chain.proceed();
+                            return result;
+                        } finally {
+                            int deferred = gate.leave(wave, result != null);
+                            if (deferred > 0) Logx.i(T, "calendar provider ready after "
+                                    + (System.nanoTime() - wave.start) / 1_000_000L + "ms deferred=" + deferred);
+                        }
+                    });
+            Logx.i(T, "calendar startup read gate installed");
+        } catch (Throwable failed) {
+            Logx.w(T, "calendar startup read gate unavailable: " + failed);
         }
     }
 

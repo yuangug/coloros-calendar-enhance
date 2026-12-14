@@ -1,4 +1,4 @@
-"""Run table loading, week completion and page selection checks without changing persistent data."""
+"""Check table reads, semester boundaries, page selection and course physics without persistent data."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -12,8 +12,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     suffix = ".exe" if (args.jdk / "bin/javac.exe").exists() else ""
     main_src = root / "app/src/main/java/com/lcodexs/coursealarm"
-    checks = ["InFlightReadsCheck", "WeekFinishCheck"]
-    sources = [main_src / f"{name}.java" for name in ("InFlightReads", "WeekFinishSchedule", "WeekPageSelection")]
+    checks = ["CalendarReadGateCheck", "InFlightReadsCheck", "WeekFinishCheck", "CoursePlayCheck"]
+    sources = [main_src / f"{name}.java" for name in ("CalendarReadGate", "InFlightReads", "WeekFinishSchedule", "WeekPageSelection",
+                                                    "CourseShape", "JellyWorld", "GlassFlow", "LetterRibbon")]
     sources += [root / "tools/tableloadcheck" / f"{name}.java" for name in checks]
     with tempfile.TemporaryDirectory(prefix="coursealarm-table-read-") as output:
         subprocess.run([str(args.jdk / "bin" / ("javac" + suffix)), "-encoding", "UTF-8", "-d", output,

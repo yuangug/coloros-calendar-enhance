@@ -30,9 +30,13 @@ final class CourseSurfaceRenderer {
         drawHeader = Ref.methodOf(cls, "drawTopTitle", Canvas.class);
         try { highlightWeekdays = cls.getDeclaredField("shouldHighlightWeekdays"); highlightWeekdays.setAccessible(true); }
         catch (ReflectiveOperationException error) { fail(error); return; }
-        Method item = Ref.methodByArity(cls, "drawCourse$drawCourseItem", 6);
+        CourseItemDraw item = CourseItemDraw.resolve(cls);
         Method courses = Ref.methodOf(cls, "drawCourse", Canvas.class);
-        if (computeRect == null || item == null || courses == null || drawHeader == null) return;
+        if (computeRect == null || item == null || courses == null || drawHeader == null) {
+            Logx.w(CourseAlarmEntry.TAG, "课程材质接口缺失: item=" + (item != null) + ", rect="
+                    + (computeRect != null) + ", courses=" + (courses != null) + ", header=" + (drawHeader != null));
+            return;
+        }
         module.hook(drawHeader).setId("course_fixed_header")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Session session = SESSIONS.get(chain.getThisObject());
@@ -53,12 +57,12 @@ final class CourseSurfaceRenderer {
             try { return chain.proceed(); }
             finally { if (session != null) session.end(); }
         });
-        module.hook(item).setId("course_material_surface").setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+        module.hook(item.method).setId("course_material_surface").setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             View table = (View)chain.getArg(0);
-            Canvas canvas = (Canvas)chain.getArg(2);
+            Canvas canvas = (Canvas)chain.getArg(item.canvasIndex);
             Session session = SESSIONS.get(table);
             if (session == null || !enabled(table, canvas)) return chain.proceed();
-            Object course = chain.getArg(4);
+            Object course = chain.getArg(item.courseIndex);
             RectF rect = (RectF)computeRect.invoke(null, table, course);
             if (rect.width() < 1 || rect.height() < 1) return chain.proceed();
             RenderNode node = session.recording(course);
@@ -67,7 +71,8 @@ final class CourseSurfaceRenderer {
             foreground.translate(-rect.left, -rect.top);
             CAPTURE.set(capture);
             try {
-                Object[] args = new Object[]{chain.getArg(0),chain.getArg(1),foreground,chain.getArg(3),course,chain.getArg(5)};
+                Object[] args = chain.getArgs().toArray();
+                args[item.canvasIndex] = foreground;
                 return chain.proceed(args);
             } finally {
                 CAPTURE.remove(); capture.restore(); node.endRecording();
@@ -108,7 +113,7 @@ final class CourseSurfaceRenderer {
             if (capture!=null && capture.colors.containsKey(paint)) { capture.alphas.put(paint,(Integer)chain.getArg(0));return chain.proceed(new Object[]{0}); }
             return chain.proceed();
         });
-        Logx.i(CourseAlarmEntry.TAG, "课程材质: 原生 COUI View / Backdrop GPU 已接入");
+        Logx.i(CourseAlarmEntry.TAG, "课程材质已接入，绘制参数个数=" + item.method.getParameterCount());
     }
     private static boolean enabled(View table, Canvas canvas) {
         return canvas.isHardwareAccelerated()
@@ -184,6 +189,46 @@ final class CourseSurfaceRenderer {
         Header header = HEADERS.get(root);
         if (header != null) header.invalidate();
     }
+
+    static CoursePlay beginPlay(android.app.Activity activity, ViewGroup root, Runnable finished) {
+        if (Build.VERSION.SDK_INT < 33 || !root.isHardwareAccelerated()) return null;
+        for (Session session : SESSIONS.values()) {
+            View table = session.table.get();
+            if (session.root.get()!=root || session.released || table==null || !table.isShown()
+                    || session.layer.play!=null || session.style==ThemeStore.STYLE_CLASSIC
+                    || session.style!=ThemeStore.style(activity) || session.compatFailed) continue;
+            // A pager mounts its neighbours too. Only accept the centred, fully settled page.
+            RectF page=new RectF(0,0,table.getWidth(),table.getHeight());
+            session.headerToRoot.mapRect(page);
+            if(Math.abs(page.centerX()-root.getWidth()*.5f)>2) continue;
+            RectF arena=new RectF(session.viewport);
+            arena.top=session.header.getBottom();
+            View bar=NewBar.barOf(activity) instanceof View v ? v : null;
+            if(bar==null || !bar.isShown()) bar=BarMode.moreButton(activity);
+            if(bar!=null) {
+                Matrix map=new Matrix();
+                bar.transformMatrixToGlobal(map); root.transformMatrixToLocal(map);
+                RectF nav=new RectF(0,0,bar.getWidth(),bar.getHeight());
+                map.mapRect(nav);
+                if(nav.top>arena.top) arena.bottom=Math.min(arena.bottom,nav.top);
+            }
+            if(arena.width()<32 || arena.height()<32) continue;
+            List<Card> selected=new ArrayList<>();
+            RectF rect=new RectF();
+            for (Card card:session.cards.values()) {
+                if(!card.seen || card.getVisibility()!=View.VISIBLE || !card.foreground.hasDisplayList()) continue;
+                rect.set(0,0,card.getWidth(),card.getHeight());
+                card.cardToRoot.mapRect(rect);
+                if(RectF.intersects(rect,arena)) selected.add(card);
+            }
+            if(selected.isEmpty()) continue;
+            CoursePlay play=new CoursePlay(activity,table,session.layer,session.scene,session.compat,arena,selected,
+                    session.style==ThemeStore.STYLE_LIQUID,finished);
+            play.start();
+            return play;
+        }
+        return null;
+    }
     static boolean hasSurface(View table) {
         Session session = SESSIONS.get(table);
         return session != null && !session.released;
@@ -198,7 +243,7 @@ final class CourseSurfaceRenderer {
             try {
                 card=session.card(course,rect,node);
                 session.retainRecording(node);
-                suppressFills=session.style!=ThemeStore.STYLE_CLASSIC;
+                suppressFills=card.liquid!=null || card.compatSurface!=null || card.nativeMaterial!=null;
             } catch (Exception error) { fail(error); }
         }
         int fills; final IdentityHashMap<Paint,Integer> colors=new IdentityHashMap<>(),alphas=new IdentityHashMap<>();
@@ -209,6 +254,8 @@ final class CourseSurfaceRenderer {
         private final WeakReference<ViewGroup> root;
         private final SurfaceLayer layer;
         private final GlassScene scene;
+        private CouiKitCourseMaterial compat;
+        private boolean compatFailed;
         private final Header header;
         private final IdentityHashMap<Object,Card> cards = new IdentityHashMap<>();
         private final Matrix contentToRoot = new Matrix();
@@ -230,14 +277,37 @@ final class CourseSurfaceRenderer {
             root.getOverlay().remove(header);
             root.getOverlay().add(header);
             table.getViewTreeObserver().addOnPreDrawListener(this);
-            style = ThemeStore.style(table.getContext()); updateTransform();
+            selectStyle(table); updateTransform();
+        }
+        private void selectStyle(View view) {
+            int next = ThemeStore.style(view.getContext());
+            if (style == next) return;
+            if (layer.play!=null) layer.play.close();
+            clearCards();
+            scene.release();
+            style = next;
+            compatFailed = false;
+            if (style == ThemeStore.STYLE_NINGGUANG && !NativeCardMaterial.supported(view.getContext().getClassLoader()))
+                compat = new CouiKitCourseMaterial();
+        }
+        private void captureScene(View view) {
+            if (style != ThemeStore.STYLE_LIQUID && compat == null) return;
+            scene.capture(view.getDrawingTime());
+            if (compat != null) {
+                try { compat.prepare(scene, NingGuang.night(view.getContext())); }
+                catch (RuntimeException error) {
+                    fail(error);
+                    clearCards();
+                    compatFailed = true;
+                    view.invalidate();
+                }
+            }
         }
         void begin() {
             View tableView=table.get(); if (tableView == null) return;
-            int next=ThemeStore.style(tableView.getContext());
-            if (style != next) { clearCards(); style=next; }
+            selectStyle(tableView);
             updateTransform();
-            if (style == ThemeStore.STYLE_LIQUID) scene.capture(tableView.getDrawingTime());
+            captureScene(tableView);
             for (Card card : cards.values()) card.seen=false;
         }
         RenderNode recording(Object entity) {
@@ -252,7 +322,7 @@ final class CourseSurfaceRenderer {
             Card card=cards.get(entity);
             boolean created=card==null;
             if (card==null) {
-                card=new Card(tableView.getContext(),style,scene,node);
+                card=new Card(tableView.getContext(),compatFailed ? ThemeStore.STYLE_CLASSIC : style,scene,node,compat);
             }
             card.entity=entity; card.rect.set(rect); card.radius=Math.min(number(Ref.field(tableView,"courseRadius")),Math.min(rect.width(),rect.height())/2);
             try {
@@ -277,7 +347,10 @@ final class CourseSurfaceRenderer {
         void end() {
             Iterator<Map.Entry<Object,Card>> iterator=cards.entrySet().iterator();
             while (iterator.hasNext()) { Card card=iterator.next().getValue();
-                if (!card.seen) { card.release();layer.removeView(card);iterator.remove(); }
+                if (!card.seen) {
+                    if(card.pose!=null && layer.play!=null) layer.play.close();
+                    card.release();layer.removeView(card);iterator.remove();
+                }
             }
         }
         private void updateTransform() {
@@ -323,6 +396,7 @@ final class CourseSurfaceRenderer {
                 card.setClipBounds(new Rect(left,top,Math.max(left,right),Math.max(top,bottom)));
                 if(layer.indexOfChild(card)!=layer.getChildCount()-1)card.bringToFront();
             } else card.setClipBounds(null);
+            if(card.pose!=null) card.pose.transform(transform);
             if (!card.cardToRoot.equals(transform)) { card.setAnimationMatrix(transform); card.cardToRoot.set(transform); card.mappingChanged=true; }
             // Clip in the layer's coordinates, including partially visible first/last rows.
             try { card.update(); } catch(Exception error) { fail(error);card.setBackgroundColor(card.courseColor); }
@@ -334,7 +408,7 @@ final class CourseSurfaceRenderer {
                 layer.setVisibility(View.INVISIBLE);
                 return true;
             }
-            if(style!=ThemeStore.style(t.getContext())){clearCards();style=ThemeStore.style(t.getContext());t.invalidate();}
+            if(style!=ThemeStore.style(t.getContext())){selectStyle(t);t.invalidate();}
             updateTransform();
             if (layer.getVisibility() == View.VISIBLE) {
                 // Offscreen pages can retain their TableView display list while HWUI
@@ -345,14 +419,22 @@ final class CourseSurfaceRenderer {
                 }
             }
             if (layer.getVisibility() == View.VISIBLE) {
-                if(style==ThemeStore.STYLE_LIQUID)scene.capture(t.getDrawingTime());
-                for(Card card:cards.values())position(card);
-                if(style==ThemeStore.STYLE_LIQUID&&scene.animated())layer.postInvalidateOnAnimation();
+                // The pager and scroll position are locked during play. The solver moves
+                // only participating cards; keep the background live for animated themes.
+                boolean playing=layer.play!=null;
+                if(!playing || scene.animated() || !scene.node.hasDisplayList()) captureScene(t);
+                if(!playing) for(Card card:cards.values())position(card);
+                if((style==ThemeStore.STYLE_LIQUID || compat!=null)&&scene.animated())layer.postInvalidateOnAnimation();
             }
             return true;
         }
-        private void clearCards(){for(Card card:cards.values())card.release();cards.clear();layer.removeAllViews();if(scratch!=null){scratch.discardDisplayList();scratch=null;}}
-        void release(){if(released)return;released=true;clearCards();scene.release();View t=table.get();ViewGroup r=root.get();
+        private void clearCards(){
+            for(Card card:cards.values())card.release();
+            cards.clear();layer.removeAllViews();
+            if(scratch!=null){scratch.discardDisplayList();scratch=null;}
+            if(compat!=null){compat.release();compat=null;}
+        }
+        void release(){if(released)return;released=true;if(layer.play!=null)layer.play.close();clearCards();scene.release();View t=table.get();ViewGroup r=root.get();
             if(t!=null){t.removeOnAttachStateChangeListener(this);if(t.getViewTreeObserver().isAlive())t.getViewTreeObserver().removeOnPreDrawListener(this);}
             if(r!=null){
                 r.getOverlay().remove(layer);
@@ -421,7 +503,8 @@ final class CourseSurfaceRenderer {
         @Override public boolean onTouchEvent(MotionEvent event){return false;}
         void release(){View heading=title.get();if(heading!=null)heading.setVisibility(View.VISIBLE);}
     }
-    private static final class SurfaceLayer extends ViewGroup {
+    static final class SurfaceLayer extends ViewGroup {
+        CoursePlay play;
         final RectF viewport=new RectF();
         SurfaceLayer(Context context){super(context);setClipChildren(false);setClipToPadding(false);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);}
         void setViewport(RectF next) {
@@ -433,43 +516,63 @@ final class CourseSurfaceRenderer {
             invalidate();
         }
         @Override protected void onLayout(boolean changed,int l,int t,int r,int b){ }
-        @Override protected void dispatchDraw(Canvas canvas){int save=canvas.save();canvas.clipRect(viewport);super.dispatchDraw(canvas);canvas.restoreToCount(save);}
+        @Override protected void dispatchDraw(Canvas canvas){
+            int save=canvas.save();
+            canvas.clipRect(play==null ? viewport : play.bounds);
+            if(play==null || !play.drawJellies(canvas)) super.dispatchDraw(canvas);
+            if (play!=null) play.drawPool(canvas);
+            canvas.restoreToCount(save);
+        }
         @Override public boolean dispatchTouchEvent(MotionEvent event){return false;}
     }
-    private static final class Card extends View {
+    static final class Card extends View {
+        CoursePlay.Pose pose;
         final RenderNode foreground;
         final RectF rect=new RectF();final Matrix cardToRoot=new Matrix();
         Object entity;
         final GlassScene scene;final LiquidCardEffect liquid;final NativeCardMaterial nativeMaterial;
+        final CouiKitCourseMaterial.Surface compatSurface;
         int paletteIndex=Integer.MIN_VALUE,courseColor;float radius;boolean seen,mappingChanged=true;
         int lastWidth=-1,lastHeight=-1,lastGeneration=-1,lastConfig;float lastRadius=-1;
-        Card(Context context,int style,GlassScene scene,RenderNode foreground)throws Exception{
+        Card(Context context,int style,GlassScene scene,RenderNode foreground,CouiKitCourseMaterial compat)throws Exception{
             super(context);this.scene=scene;this.foreground=foreground;setWillNotDraw(false);setClickable(false);setFocusable(false);setForceDarkAllowed(false);
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            if(style==ThemeStore.STYLE_LIQUID){liquid=new LiquidCardEffect(getResources().getDisplayMetrics().density);nativeMaterial=null;}
-            else if(style==ThemeStore.STYLE_NINGGUANG){liquid=null;nativeMaterial=new NativeCardMaterial(this);}
-            else{liquid=null;nativeMaterial=null;}
+            liquid=style==ThemeStore.STYLE_LIQUID ? new LiquidCardEffect(getResources().getDisplayMetrics().density) : null;
+            nativeMaterial=style==ThemeStore.STYLE_NINGGUANG && compat==null ? new NativeCardMaterial(this) : null;
+            compatSurface=compat!=null ? compat.new Surface() : null;
             setOutlineProvider(new ViewOutlineProvider(){@Override public void getOutline(View view,Outline outline){outline.setRoundRect(0,0,getWidth(),getHeight(),radius);}});
+            if(compatSurface!=null){
+                setClipToOutline(true);
+                setElevation(2 * getResources().getDisplayMetrics().density);
+            }
         }
         void update()throws Exception{
             int config=getResources().getConfiguration().hashCode();
             boolean geometry=lastWidth!=getWidth()||lastHeight!=getHeight()||lastRadius!=radius;
-            boolean liquidChanged=liquid!=null&&(mappingChanged||lastGeneration!=scene.generation||liquid.needsRecording());
+            boolean sampleChanged=(liquid!=null || compatSurface!=null) && (mappingChanged || lastGeneration!=scene.generation)
+                    || liquid!=null && liquid.needsRecording();
             // Native COUI blur follows the View's RenderNode transform. Re-recording
             // text/edges on every pager pixel only adds UI-thread work. Liquid glass
             // does need a new source transform to keep its background sample aligned.
-            if(!geometry&&!liquidChanged&&lastConfig==config){mappingChanged=false;return;}
+            if(!geometry&&!sampleChanged&&lastConfig==config){mappingChanged=false;return;}
             if(geometry)foreground.setPosition(0,0,getWidth(),getHeight());
             if(geometry)invalidateOutline();
             if(liquid!=null)liquid.update(getWidth(),getHeight(),radius,cardToRoot,scene);
+            if(compatSurface!=null){
+                if(geometry || lastConfig!=config)
+                    compatSurface.resize(getWidth(),getHeight(),radius,radius,getResources().getDisplayMetrics().density);
+                if(geometry || mappingChanged)compatSurface.map(cardToRoot);
+            }
             if(nativeMaterial!=null && (geometry || lastConfig!=config)){nativeMaterial.update(radius);setClipToOutline(true);invalidateOutline();}
             lastWidth=getWidth();lastHeight=getHeight();lastRadius=radius;lastGeneration=scene.generation;lastConfig=config;mappingChanged=false;
             invalidate();
         }
         @Override protected void onDraw(Canvas canvas){
             if(liquid!=null)liquid.draw(canvas,courseColor);
+            if(compatSurface!=null)compatSurface.draw(canvas,getWidth(),getHeight());
             if(nativeMaterial!=null)nativeMaterial.drawEdge(canvas);
-            canvas.drawRenderNode(foreground);
+            if (pose!=null) pose.foreground(canvas);
+            else canvas.drawRenderNode(foreground);
         }
         @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(nativeMaterial!=null)try{nativeMaterial.attach();}catch(Exception error){fail(error);}}
         @Override protected void onDetachedFromWindow(){if(nativeMaterial!=null)nativeMaterial.release();super.onDetachedFromWindow();}

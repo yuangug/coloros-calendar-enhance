@@ -273,6 +273,9 @@ public final class DeviceVerification {
             int count=input.optInt("count",2);for(int i=0;i<count;i++){Course c=new Course();c.name="CA_VERIFY_"+input.optString("suffix","A")+"_"+i;c.room="TEST";c.teacher="TEST";c.day=i%7;c.startNode=i%2*2;c.endNode=c.startNode+1;c.color=i%12;for(int w=1;w<=table.weekCount;w++)c.weeks.set(w);list.add(c);}
             if(input.optBoolean("invalid")&&!list.isEmpty())list.get(0).endNode=999;
             CourseMutations.Mode mode=CourseMutations.Mode.valueOf(input.optString("mode","APPEND"));
+            if (mode == CourseMutations.Mode.NEW_TABLE && input.optBoolean("currentTerm")
+                    && input.optString("suffix").startsWith("ASTRA_"))
+                table = table.copyWithTerm(TableCtx.mondayOfCurrentWeek());
             CourseMutations.importCourses(app,table,list,mode,"CA_VERIFY_"+input.optString("suffix","TABLE"),result->{
                 lastToken=result.undoToken;try{JSONObject out=inspect().put("success",result.success).put("message",result.message).put("token",result.undoToken).put("resultCalendarId",result.calendarId);reply(out,null);}
                 catch(Exception e){reply(null,e);}

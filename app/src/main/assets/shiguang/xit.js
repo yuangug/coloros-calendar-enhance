@@ -1,19 +1,49 @@
 // Local adapter. Read only the selected school's timetable and teaching calendar.
-(function (token) {
+(function (token, replay) {
     const home = 'https://xgjwxt.xit.edu.cn';
+    const coursePath = '/jsxsd/xskb/xskb_list.do';
     if (location.origin !== home) return false;
     const text = el => (el?.textContent || '').replace(/\s+/g, ' ').trim();
     const termOf = doc => doc.querySelector('select[name="xnxq01id"],#xnxq01id,input[name="xnxq"]')?.value || '';
     const cleanTerm = s => /^\d{4}-\d{4}-[12]$/.test(s);
+    function problem(reason, message) { return Object.assign(Error(message), {reason}); }
+    function courseUrl(raw, base) {
+        try {
+            const u = new URL(raw,base);
+            if (u.origin !== home || u.username || u.password || u.pathname !== coursePath || u.href.length > 2048) return '';
+            u.hash = ''; return u.href;
+        } catch (_) { return ''; }
+    }
+    function menuLink(docs) {
+        for (const doc of docs) for (const el of doc.querySelectorAll('a[href],[data-url],[data-href]')) {
+            const label = text(el) || (el.getAttribute('title') || '').trim();
+            if (label !== '学期理论课表' && el.getAttribute('title') !== '学期理论课表') continue;
+            for (const attr of ['data-url','data-href','href']) try {
+                const value = el.getAttribute(attr);
+                if (!value || value[0] === '#') continue;
+                const url = courseUrl(value, doc.baseURI);
+                if (url) return url;
+            } catch (_) {}
+        }
+        return '';
+    }
+    const login = docs => docs.some(d => d.querySelector('form input[type="password"]'));
+    const needsMenu = () => problem('menu','请在教务系统菜单中打开「学期理论课表」，选择学期和全部周次，再点「解析课表」');
     async function read(path, params) {
         const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 8000);
         try {
-            const r = await fetch(path, {method:params ? 'POST' : 'GET', body:params, credentials:'same-origin',
-                redirect:'error', signal:controller.signal});
-            if (!r.ok || new URL(r.url).origin !== home) throw Error();
+            const r = await fetch(path, {method:params ? 'POST' : 'GET', body:params, mode:'same-origin',
+                credentials:'same-origin', signal:controller.signal});
+            if (r.status === 401) throw problem('login','教务系统要求重新登录（401）');
+            if (!r.ok) throw problem([408,429].includes(r.status) || r.status>=500 ? 'temporary' : 'page',
+                '教务系统返回 HTTP '+r.status);
+            if (new URL(r.url).origin !== home) throw problem('menu','教务页面离开了绑定的网站');
             const html = await r.text();
-            if (html.length > 1800000) throw Error();
+            if (html.length > 1800000) throw problem('page','教务页面内容过大');
             return new DOMParser().parseFromString(html,'text/html');
+        } catch (err) {
+            if (err.reason) throw err;
+            throw problem('temporary',err.name==='AbortError' ? '教务系统响应超时' : '未能读取教务网页，请检查网络后重试');
         } finally { clearTimeout(timer); }
     }
     function dates(doc, term) {
@@ -88,8 +118,36 @@
                 if (child && child.location.origin===home && !docs.includes(child) && docs.length<12) docs.push(child);
             } catch (_) {}
         }
-        let doc = docs.find(d => d.querySelector('#timetable .kbcontent') && cleanTerm(termOf(d)));
-        if (!doc) throw Error('请登录后打开「学期理论课表」，再点解析课表');
+        const tableDoc = d => d.querySelector('#timetable .kbcontent') && cleanTerm(termOf(d));
+        let doc = docs.find(tableDoc);
+        let entryUrl = doc && doc.location ? courseUrl(doc.location.href) : '';
+        if (replay) {
+            let entry = docs.find(d => cleanTerm(termOf(d)) && (d.querySelector('#timetable') || d.querySelector('select[name="zc"]')));
+            entryUrl = entry && entry.location ? courseUrl(entry.location.href) : '';
+            if (!entry) {
+                if (login(docs)) throw problem('login','教务系统已返回登录页，请重新登录');
+                const link = menuLink(docs);
+                if (!link) throw needsMenu();
+                entry = await read(link); entryUrl = link;
+                if (login([entry])) throw problem('login','打开学期理论课表时教务系统要求重新登录');
+                if (!cleanTerm(termOf(entry))) throw needsMenu();
+            }
+            // Same GET (menu entry) -> POST (school's term query) as the foreground. Always request
+            // the bound semester, even if the default page was empty or showed another term.
+            const action = entry.querySelector('select[name="xnxq01id"]')?.form?.getAttribute('action') || '';
+            const postUrl = courseUrl(action, entryUrl || home + coursePath);
+            if (!postUrl) throw needsMenu();
+            const result = await read(postUrl, new URLSearchParams(replay));
+            if (login([result]) && !tableDoc(result)) throw problem('login','查询学期理论课表时教务系统要求重新登录');
+            doc = tableDoc(result) ? result : null;
+            if (!doc) throw problem('page','学校没有返回完整的学期课程，原课表未改动');
+        }
+        if (!doc) {
+            if (login(docs)) throw problem('login','请先登录教务系统，再打开菜单里的「学期理论课表」');
+            const link = menuLink(docs);
+            if (link) return {type:'menu',url:link};
+            throw needsMenu();
+        }
         const term=termOf(doc), pick=doc.querySelector('select[name="xnxq01id"]'), week=doc.querySelector('select[name="zc"]');
         if ((week && !['','0','all'].includes(week.value)) ||
                 (pick && pick.querySelector('option[selected]') && pick.querySelector('option[selected]').value !== term))
@@ -120,14 +178,15 @@
         // Send only the timetable, not the enclosing page, inputs or session credentials.
         const copy=t.cloneNode(true);
         for(const el of copy.querySelectorAll('script,input,button,iframe,style')) el.remove();
-        return {type:'xit',term,table:copy.outerHTML,slots,anchors,begin};
+        const mode=doc.querySelector('select[name="kbjcmsid"]')?.value || '';
+        return {type:'xit',term,mode,entryUrl,table:copy.outerHTML,slots,anchors,begin};
     }
     function connect(e) {
         if (e.data!==token || e.ports?.length!==1) return;
         window.removeEventListener('message',connect);
         const port=e.ports[0];
         collect().then(r=>port.postMessage(JSON.stringify(r))).catch(err=>
-            port.postMessage(JSON.stringify({type:'error',message:err.message || '读取学校课表失败'})));
+            port.postMessage(JSON.stringify({type:'error',reason:err.reason || '',message:err.message || '读取学校课表失败'})));
     }
     window.addEventListener('message',connect);
     return true;

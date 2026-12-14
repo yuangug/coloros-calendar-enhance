@@ -20,9 +20,10 @@ final class TransferUi {
     /** A native preference row inside one shared panel/card, not a separate card per item. */
     static RescheduleNativeUi.Row row(RescheduleNativeUi ui, String title, Runnable click) throws Exception {
         RescheduleNativeUi.Row row = ui.row(title, "", click);
-        RescheduleNativeUi.call(row.view, "setMarginHorizontal", 0);
-        RescheduleNativeUi.call(row.view, "setPositionInGroup", 2);
-        RescheduleNativeUi.call(row.view, "refreshCardBg", Color.TRANSPARENT);
+        Class<?> cls = row.view.getClass();
+        Ref.call(row.view, Ref.methodOf(cls, "setMarginHorizontal", int.class), 0);
+        Ref.call(row.view, Ref.methodOf(cls, "setPositionInGroup", int.class), 2);
+        Ref.call(row.view, Ref.methodOf(cls, "refreshCardBg", int.class), Color.TRANSPARENT);
         row.view.setPaddingRelative(ui.space(24), row.view.getPaddingTop(), ui.space(24), row.view.getPaddingBottom());
         TextView label = row.view.findViewById(android.R.id.title);
         label.setSingleLine(false); label.setMaxLines(4);

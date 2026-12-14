@@ -2,7 +2,7 @@
 
 在 ColorOS 日历主页底栏打开「课程表」，就能查看本周安排、导入学校课表、拖动调课。课前提醒仍由日历发出，早晨和下午的闹钟则交给系统时钟。
 
-[下载 APK](https://github.com/Xposed-Modules-Repo/io.github.yuangug.coursealarm/releases/latest) · [0.10.3 更新记录](CHANGELOG-0.10.3.md) · [反馈问题](https://github.com/yuangug/coloros-calendar-enhance/issues)
+[下载 APK](https://github.com/Xposed-Modules-Repo/io.github.yuangug.coursealarm/releases/latest) · [0.10.4 更新记录](CHANGELOG-0.10.4.md) · [反馈问题](https://github.com/yuangug/coloros-calendar-enhance/issues)
 
 ## 安装与首次使用
 
@@ -12,8 +12,6 @@
 4. 在预览中核对目标课表、课程数和节次，选择**追加、替换或新建**。退出预览不会写入。要备份当前课表，选 **⋮ → 导出课表**。
 
 拾光适配器随模块提供，无需安装拾光应用。旧版 Excel 的 `.xls` 文件需先另存为 `.xlsx`。
-
-### 
 
 ## 日常使用
 

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <permission android:name="${applicationId}.permission.SEND_TIMETABLE_SYNC"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.SEND_TIMETABLE_SYNC" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application>
+        <provider
+            android:name="com.lcodexs.coursealarm.CourseAutoSyncProvider"
+            android:authorities="${applicationId}.auto_sync"
+            android:exported="${autoSyncExported}" />
+    </application>
+</manifest>

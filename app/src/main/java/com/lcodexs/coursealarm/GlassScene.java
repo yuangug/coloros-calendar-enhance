@@ -38,7 +38,12 @@ final class GlassScene {
         View window = ThemeWindowBackground.anchor(view);
         next += ":" + window.getWidth() + ":" + window.getHeight() + ":" + ThemeWindowBackground.windowToLocal(window, view);
         View image = view.findViewWithTag(HostTablePage.TAG_BG);
-        if (image instanceof ImageView) next += ":" + ((ImageView)image).getImageMatrix();
+        if (image instanceof ImageView iv) {
+            Drawable drawable = iv.getDrawable();
+            next += ":" + iv.getImageMatrix() + ":" + System.identityHashCode(drawable) + ":" + iv.getAlpha()
+                    + ":" + iv.getVisibility() + ":" + iv.getImageAlpha()
+                    + ":" + (drawable == null ? null : drawable.getBounds());
+        }
         if (node.hasDisplayList() && next.equals(key) && (!animated() || frame == frameId)) return;
         key = next; frame = frameId;
         node.setPosition(0, 0, view.getWidth(), view.getHeight());

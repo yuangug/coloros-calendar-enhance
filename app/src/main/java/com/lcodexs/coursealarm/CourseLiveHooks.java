@@ -27,17 +27,20 @@ final class CourseLiveHooks {
     private static final Map<Activity, CourseOccurrence> detailClicks = Collections.synchronizedMap(new WeakHashMap<>());
     private static volatile Object fluidManager;
     private static volatile CourseWindowPublisher windowPublisher;
-    private static ClassLoader host;
+    private static Class<?> managerType;
 
     static void install(XposedModule module, ClassLoader loader, Context app) {
         if (android.os.Build.VERSION.SDK_INT >= 28 && !app.getPackageName().equals(android.app.Application.getProcessName())) return;
-        host = loader; CourseLiveCoordinator.init(app);
+        managerType = Ref.cls(loader, ROOT + "FluidSeedingManager");
+        CourseLiveCoordinator.init(app);
         try { installNotification(module, loader); }
         catch (Throwable error) { Logx.e(CourseAlarmEntry.TAG, "live notification hooks", error); }
         try { installClick(module, loader); }
         catch (Throwable error) { Logx.e(CourseAlarmEntry.TAG, "live click hooks", error); }
-        try { installFluid(module, loader); }
-        catch (Throwable error) { Logx.e(CourseAlarmEntry.TAG, "live fluid hooks", error); }
+        if (managerType != null) {
+            try { installFluid(module, loader); }
+            catch (Throwable error) { Logx.e(CourseAlarmEntry.TAG, "live fluid hooks", error); }
+        } else Logx.i(CourseAlarmEntry.TAG, "日历未内置课程流体云，课程提醒入口=" + CourseLiveCapabilities.notificationHook);
         try {
             Method receive = Ref.methodOf(Ref.cls(loader, CourseLiveCoordinator.RECEIVER), "onReceive", Context.class, Intent.class);
             module.hook(receive).setId("course_live_private_receiver").intercept(chain -> {
@@ -66,20 +69,41 @@ final class CourseLiveHooks {
         } catch (Throwable error) { Logx.e(CourseAlarmEntry.TAG, "live revalidation hook", error); }
     }
 
+    static boolean hasSeedling() { return managerType != null; }
+    static boolean canSendWindowCard() { return windowPublisher != null; }
+    static boolean islandSupported() { return !hasSeedling() || CourseSeedlingRouting.available; }
+
+    static boolean isCourseInfo(Object info) {
+        if (info == null) return false;
+        Method check = Ref.methodOf(info.getClass(), "isCourse");
+        if (check != null) return Boolean.TRUE.equals(Ref.call(info, check));
+        // 16.24.2: only this event type has EditType.COURSE. Tasks share the interface.
+        return !hasSeedling() && "com.android.calendar.alerts.EventNotificationInfo".equals(info.getClass().getName())
+                && Ref.field(info, "mExtendedProperties") instanceof Integer type && type == CourseWriter.COURSE_EXT_PROP;
+    }
+
+    static Method notificationFactory(ClassLoader loader) {
+        Class<?> info = Ref.cls(loader, "com.android.calendar.alerts.INotificationInfo");
+        if (info == null) return null;
+        for (String name : new String[]{"com.android.calendar.alerts.l", "com.android.calendar.alerts.o", "com.android.calendar.alerts.i"}) {
+            Class<?> factory = Ref.cls(loader, name);
+            if (factory == null) continue;
+            for (Method method : factory.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) && method.getReturnType() == Notification.class
+                        && java.util.Arrays.equals(method.getParameterTypes(), new Class<?>[]{
+                            Context.class, info, int.class, boolean.class, String.class, boolean.class})) return method;
+            }
+        }
+        return null;
+    }
+
     private static void installNotification(XposedModule module, ClassLoader loader) {
-        // The factory name is checked in all supported APKs; match the full shape, not a one-letter name alone.
-        for (String name : new String[]{"com.android.calendar.alerts.l", "com.android.calendar.alerts.o"}) {
-        Class<?> factory = Ref.cls(loader, name);
-        if (factory == null) continue;
-        for (Method method : factory.getDeclaredMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (!Modifier.isStatic(method.getModifiers()) || method.getReturnType() != Notification.class
-                    || types.length != 6 || types[0] != Context.class
-                    || !types[1].getSimpleName().equals("INotificationInfo") || types[2] != int.class
-                    || types[3] != boolean.class || types[4] != String.class || types[5] != boolean.class) continue;
+        Method method = notificationFactory(loader);
+        if (method != null) {
             module.hook(method).setId("course_live_notification_factory").intercept(chain -> {
                 Notification notification = (Notification) chain.proceed(); Object info = chain.getArg(1);
-                if (notification != null && Boolean.TRUE.equals(Ref.callName(info, "isCourse"))) {
+                if (notification != null && isCourseInfo(info)
+                        && (CourseLiveCoordinator.number(info, "getAlertFeatures") & 16) == 0) {
                     notification.extras.putString("lspx.course.publication", java.util.UUID.randomUUID().toString());
                     notification.extras.putBoolean("lspx.course.local", (Boolean) chain.getArg(5));
                     notification.extras.putLong("lspx.course.alarm", CourseLiveCoordinator.number(info, "getAlarmTime"));
@@ -90,22 +114,23 @@ final class CourseLiveHooks {
             });
             CourseLiveCapabilities.notificationHook = true;
         }
-        }
         Method notify = Ref.methodOf(NotificationManager.class, "notify", String.class, int.class, Notification.class);
         module.hook(notify).setId("course_live_after_native_publish").intercept(chain -> {
             Notification notification = (Notification) chain.getArg(2);
             Object info = candidates.remove(notification);
-            CourseOccurrence item = info == null ? null : CourseLiveCoordinator.find(
+            if (info == null || !"tag_normal_remind".equals(chain.getArg(0))
+                    || (Integer) chain.getArg(1) != (int) CourseLiveCoordinator.number(info, "getTargetId")) return chain.proceed();
+            CourseOccurrence item = CourseLiveCoordinator.find(
                     CourseLiveCoordinator.number(info, "getTargetId"), CourseLiveCoordinator.number(info, "getBeginTime"));
+            if (item != null && notification.extras.getBoolean("lspx.course.local") != CalendarBackend.LOCAL.equals(item.backend))
+                return chain.proceed();
             if (CourseLiveCoordinator.suppressed(item)) return null;
-            if (item != null && "tag_normal_remind".equals(chain.getArg(0))
-                    && (Integer) chain.getArg(1) == (int) item.eventId
-                    && CourseLiveSeedlingState.hasNotification(item)) {
+            if (item != null && CourseLiveSeedlingState.hasNotification(item)) {
                 CourseLiveCoordinator.rememberClick(item, CourseLiveCoordinator.number(info, "getAlarmTime"));
                 return null;
             }
             Object result = chain.proceed();
-            if (info != null) CourseLiveCoordinator.notification(info, notification);
+            CourseLiveCoordinator.notification(info, notification);
             return result;
         });
     }
@@ -156,7 +181,7 @@ final class CourseLiveHooks {
     }
 
     private static void installFluid(XposedModule module, ClassLoader loader) throws Exception {
-        Class<?> managerClass = Class.forName(ROOT + "FluidSeedingManager", false, loader);
+        Class<?> managerClass = managerType;
         // Do not initialize this singleton during Application.attach: it resolves the host Application.
         for (Method method : managerClass.getDeclaredMethods()) {
             if (method.getName().equals("closeFluidSeedingCard") && method.getParameterCount() == 1) {
@@ -415,8 +440,8 @@ final class CourseLiveHooks {
     }
     private static long modelEvent(Object model) { return CourseLiveCoordinator.number(model, "getEventId"); }
     private static Object manager() {
-        if (fluidManager == null && host != null) try {
-            fluidManager = Class.forName(ROOT + "FluidSeedingManager", false, host).getField("INSTANCE").get(null);
+        if (fluidManager == null && managerType != null) try {
+            fluidManager = managerType.getField("INSTANCE").get(null);
         } catch (Exception error) { Logx.w(CourseAlarmEntry.TAG, "live native manager unavailable: " + error); }
         return fluidManager;
     }

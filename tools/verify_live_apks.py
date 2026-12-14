@@ -45,6 +45,7 @@ def contracts():
     result = [
         method("com.android.calendar.oppo.alerts.OppoAlertActivity", "onCreate", "(Landroid/os/Bundle;)V"),
         method("com.android.calendar.alerts.DeleteAlertReceiver", "onReceive", "(Landroid/content/Context;Landroid/content/Intent;)V"),
+        method("com.android.calendar.alerts.AlertReceiver", "onReceive", "(Landroid/content/Context;Landroid/content/Intent;)V"),
         field(manager, "INSTANCE", "L" + manager.replace(".", "/") + ";", True),
         method(manager, "getFluidSeedingCards", "()Ljava/util/concurrent/ConcurrentHashMap;"),
         method(manager, "getFluidSeedingCards", "(Ljava/lang/String;)" + ICARD),
@@ -74,6 +75,12 @@ def contracts():
         field("com.oplus.pantanal.seedling.bean.SeedlingHostEnum", "AOD", "Lcom/oplus/pantanal/seedling/bean/SeedlingHostEnum;", True),
         method("com.oplus.pantanal.seedling.update.SeedlingCardOptions", "getShowHostMap", "()Ljava/util/Map;"),
         method("com.oplus.pantanal.seedling.update.SeedlingCardOptions", "setShowHostMap", "(Ljava/util/Map;)V"),
+        method("com.oplus.pantanal.seedling.update.SeedlingCardOptions", "setRequestShowPanel", "(Ljava/lang/Boolean;)V"),
+        method("com.oplus.pantanal.seedling.update.SeedlingCardOptions", "setMilestone", "(Z)V"),
+        method("com.oplus.pantanal.seedling.update.SeedlingCardOptions", "setRequestHideStatusBar", "(Z)V"),
+        method("com.oplus.pantanal.seedling.util.SeedlingTool", "updateAllCardData",
+               "(" + CARD + "Ljava/lang/String;Lorg/json/JSONObject;Lcom/oplus/pantanal/seedling/update/SeedlingCardOptions;"
+               "ILcom/oplus/pantanal/seedling/update/INegativeFeedbackCallback;)V"),
         method(seedling, "getWidgetCode", "()Ljava/lang/String;"),
         method(seedling, "getServiceInstanceId", "()Ljava/lang/String;"),
         method(seedling, "setServiceInstanceId", "(Ljava/lang/String;)V"),

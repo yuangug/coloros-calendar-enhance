@@ -102,7 +102,7 @@ final class RescheduleUi {
             LinearLayout actions = ui.column();
             for (int i = 0; i < SCOPES.length; i++) {
                 final int index = i;
-                RescheduleNativeUi.Row row = ui.row(SCOPES[i], "", () -> chooseScope(index));
+                RescheduleNativeUi.Row row = TransferUi.row(ui, SCOPES[i], () -> chooseScope(index));
                 actions.addView(row.view, new LinearLayout.LayoutParams(-1, -2)); scopeRows.add(row.view);
             }
             main = ui.sheet("此更改应用范围？", actions, "取消", this::finish, this::mainDismissed);

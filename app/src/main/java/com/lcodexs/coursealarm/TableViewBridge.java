@@ -2,6 +2,7 @@ package com.lcodexs.coursealarm;
 
 import android.app.Activity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.MotionEvent;
 import android.graphics.Rect;
 import android.widget.PopupWindow;
@@ -225,6 +226,10 @@ final class TableViewBridge {
         try {
             CallbackState state = ensureCallback(activity, host);
             View content = popup.getContentView();
+            if (ThemeStore.style(activity) == ThemeStore.STYLE_NINGGUANG && android.os.Build.VERSION.SDK_INT >= 33) {
+                View materialSurface = findMaterialSurface(content);
+                if (materialSurface != null) CouiPanelCompat.installPopupFallback(activity, materialSurface);
+            }
             int id = activity.getResources().getIdentifier("btn_copy", "id", activity.getPackageName());
             View action = id == 0 ? null : content.findViewById(id);
             if (action == null) throw new IllegalStateException("原生复制菜单不可用");
@@ -264,6 +269,19 @@ final class TableViewBridge {
                 });
             }
         } catch (Exception error) { failed(activity, error); }
+    }
+
+    private static View findMaterialSurface(View view) {
+        if (view == null) return null;
+        if (view.getClass().getName().contains("COUICardView")) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findMaterialSurface(group.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private static void failed(Activity activity, Exception error) {

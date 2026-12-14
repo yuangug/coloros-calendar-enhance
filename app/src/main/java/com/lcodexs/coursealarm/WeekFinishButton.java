@@ -17,22 +17,23 @@ import android.widget.TextView;
 /** A real accessible title action above the course surfaces. The touch area spans the title row. */
 final class WeekFinishButton extends FrameLayout {
     static final String LABEL = "结束本周课程";
-    WeekFinishButton(Context context, Runnable click) {
+    WeekFinishButton(Context context, String label, Runnable click) {
         super(context);
         setClipChildren(false);
         setFocusable(true);
-        setContentDescription(LABEL);
+        setContentDescription(label);
         setOnClickListener(v -> click.run());
-        addView(new Capsule(context), new LayoutParams(-2, -2, Gravity.CENTER));
+        addView(new Capsule(context, label), new LayoutParams(-2, -2, Gravity.CENTER));
     }
 
     @Override public CharSequence getAccessibilityClassName() { return android.widget.Button.class.getName(); }
 
     private static final class Capsule extends TextView {
         NativeCardMaterial material;
-        Capsule(Context context) {
+        LegacyNingGuangSurface legacy;
+        Capsule(Context context, String label) {
             super(context);
-            setText(LABEL);
+            setText(label);
             setSingleLine();
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -59,9 +60,13 @@ final class WeekFinishButton extends FrameLayout {
         @Override protected void onAttachedToWindow() {
             super.onAttachedToWindow();
             try {
-                material = new NativeCardMaterial(this);
-                material.attach();
-                if (getHeight() > 0) material.update(getHeight() / 2f);
+                if(NativeCardMaterial.supported(getContext().getClassLoader())){
+                    material = new NativeCardMaterial(this);
+                    material.attach();
+                    if (getHeight() > 0) material.update(getHeight() / 2f);
+                }else if(android.os.Build.VERSION.SDK_INT>=33){
+                    legacy=new LegacyNingGuangSurface(this,-1,this::fallback);
+                }else fallback();
             } catch (Exception unavailable) { fallback(); }
         }
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -72,6 +77,7 @@ final class WeekFinishButton extends FrameLayout {
         }
         private void fallback() {
             if (material != null) { material.release(); material = null; }
+            if (legacy != null) { legacy.release(); legacy = null; }
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(NingGuang.night(getContext()) ? 0xF0303030 : 0xF0F8F8F8);
             bg.setCornerRadius(dp(26));
@@ -79,10 +85,15 @@ final class WeekFinishButton extends FrameLayout {
         }
         @Override protected void onDraw(Canvas canvas) {
             if (material != null) material.drawEdge(canvas);
+            else if(legacy!=null) {
+                legacy.draw(canvas);
+                canvas.drawColor(NingGuang.night(getContext())?0x5420242b:0x62ffffff);
+            }
             super.onDraw(canvas);
         }
         @Override protected void onDetachedFromWindow() {
             if (material != null) { material.release(); material = null; }
+            if (legacy != null) { legacy.release(); legacy = null; }
             super.onDetachedFromWindow();
         }
     }

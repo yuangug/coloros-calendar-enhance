@@ -1,6 +1,8 @@
 package com.lcodexs.coursealarm;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.view.View;
 
 import java.lang.reflect.Method;
 
@@ -35,6 +37,25 @@ final class HostCreateSheet {
             // the dialog and pressing its close button save a default timetable.
             // The enhanced menu is an explicit create action, so dismissal must be inert.
             target.invoke(null, a, Boolean.TRUE);
+            try {
+                int titleId = a.getResources().getIdentifier("tv_title", "id", a.getPackageName());
+                int takeId = a.getResources().getIdentifier("ll_take", "id", a.getPackageName());
+                for (java.lang.reflect.Field field : target.getDeclaringClass().getDeclaredFields()) {
+                    if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                            || !Dialog.class.isAssignableFrom(field.getType())) continue;
+                    field.setAccessible(true);
+                    Object value = field.get(null);
+                    if (value instanceof Dialog dialog && dialog.isShowing()) {
+                        View title = dialog.findViewById(titleId);
+                        if (title != null && title.getParent() instanceof View root && root.findViewById(takeId) != null) {
+                            CouiPanelCompat.installFallback(a, dialog, root);
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception | LinkageError error) {
+                Logx.w(T, "保留创建课表原生背景: " + error);
+            }
             Logx.i(T, "创建课表：已弹宿主原生面板 method=" + target.getName()
                     + "（拍照导入 / 相册导入 / 手动创建）");
             return true;

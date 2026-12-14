@@ -75,6 +75,7 @@ final class UndoBar implements Application.ActivityLifecycleCallbacks {
     }
     private static final class MaterialRow extends LinearLayout {
         private NativeCardMaterial material;
+        private LegacyNingGuangSurface legacy;
         private final Paint progress=new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path ring=new Path(),remainingRing=new Path();
         private final PathMeasure perimeter=new PathMeasure();
@@ -82,13 +83,22 @@ final class UndoBar implements Application.ActivityLifecycleCallbacks {
         private final float density;
         MaterialRow(Context context){super(context);density=getResources().getDisplayMetrics().density;setWillNotDraw(false);setClipToOutline(true);
             setOutlineProvider(new ViewOutlineProvider(){@Override public void getOutline(View v,Outline outline){outline.setRoundRect(0,0,getWidth(),getHeight(),22*density);}});
-            try{material=new NativeCardMaterial(this);}catch(Exception error){fallback();Logx.w(CourseAlarmEntry.TAG,"撤回栏使用宿主普通背景: "+error);}
+            try{
+                if(NativeCardMaterial.supported(context.getClassLoader())) material=new NativeCardMaterial(this);
+                else if(ThemeStore.style(context)!=ThemeStore.STYLE_NINGGUANG||Build.VERSION.SDK_INT<33) fallback();
+            }catch(Exception error){fallback();Logx.w(CourseAlarmEntry.TAG,"撤回栏材质初始化失败: "+error);}
         }
-        private void fallback(){GradientDrawable bg=new GradientDrawable();bg.setColor(themeColor(getContext(),android.R.attr.colorBackground,NingGuang.night(getContext())?0xFF303030:0xFFF8F8F8));bg.setCornerRadius(22*density);setBackground(bg);}
-        @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(material!=null)try{material.attach();material.update(22*density);}catch(Exception e){material.release();material=null;fallback();}}
+        private void fallback(){if(legacy!=null){legacy.release();legacy=null;}GradientDrawable bg=new GradientDrawable();bg.setColor(themeColor(getContext(),android.R.attr.colorBackground,NingGuang.night(getContext())?0xFF303030:0xFFF8F8F8));bg.setCornerRadius(22*density);setBackground(bg);}
+        @Override protected void onAttachedToWindow(){
+            super.onAttachedToWindow();
+            if(material!=null)try{material.attach();material.update(22*density);}catch(Exception e){material.release();material=null;fallback();}
+            else if(ThemeStore.style(getContext())==ThemeStore.STYLE_NINGGUANG&&Build.VERSION.SDK_INT>=33)
+                legacy=new LegacyNingGuangSurface(this,22*density,this::fallback);
+            else fallback();
+        }
         @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){super.onSizeChanged(w,h,oldw,oldh);invalidateOutline();if(material!=null)try{material.update(22*density);}catch(Exception ignored){}}
         @Override protected void dispatchDraw(Canvas canvas){
-            if(material!=null)material.drawEdge(canvas);super.dispatchDraw(canvas);
+            if(material!=null)material.drawEdge(canvas);else if(legacy!=null)legacy.draw(canvas);super.dispatchDraw(canvas);
             if(deadline==0||restoring)return;
             float fraction=Math.max(0,Math.min(1,(deadline-SystemClock.elapsedRealtime())/3000f));
             if(ringWidth!=getWidth()||ringHeight!=getHeight()){
@@ -105,7 +115,7 @@ final class UndoBar implements Application.ActivityLifecycleCallbacks {
             progress.setAlpha(210);canvas.drawPath(remainingRing,progress);
             if(fraction>0&&isAttachedToWindow())postInvalidateOnAnimation();
         }
-        @Override protected void onDetachedFromWindow(){if(material!=null)material.release();super.onDetachedFromWindow();}
+        @Override protected void onDetachedFromWindow(){if(material!=null)material.release();if(legacy!=null){legacy.release();legacy=null;}super.onDetachedFromWindow();}
     }
     private static void expire() { String expired = token; token = null; remove(); if (expired != null) CourseMutations.expire(expired); }
     static void finish(String expectedToken, String text) {

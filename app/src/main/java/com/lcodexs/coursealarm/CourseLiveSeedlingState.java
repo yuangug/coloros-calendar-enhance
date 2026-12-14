@@ -330,7 +330,8 @@ final class CourseLiveSeedlingState {
                 Class<?> helper = Class.forName(ROOT + "NotificationFluidSeedingHelper", false, app.getClassLoader());
                 for (Object card : entry.cards.values()) {
                     java.lang.reflect.Method update = Ref.methodByArity(helper, "updateFluidCard", 3);
-                    update.invoke(null, card, model, Boolean.FALSE);
+                    // This is a content refresh. A false capsule hint marks it as a new milestone.
+                    update.invoke(null, card, model, (Object) null);
                 }
                 entry.last = current;
             } catch (Exception error) { Logx.e(CourseAlarmEntry.TAG, "live existing native card update", error); }

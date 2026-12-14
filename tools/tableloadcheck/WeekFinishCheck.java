@@ -53,6 +53,27 @@ public final class WeekFinishCheck {
         test(!excluded.at(time(CN,"2026-11-13T11:00"),true,NONE).finished(), "additional Saturday occurrence");
         test(excluded.at(time(CN,"2026-11-14T10:45"),true,NONE).offer(1), "rescheduled occurrence ended");
 
+        long last = time(CN,"2026-11-14T10:45");
+        test(!empty.celebration(last,0).visible(), "empty semester does not celebrate");
+        test(!term.celebration(end,0).visible(), "a later teaching week prevents early fireworks");
+        test(overnight.celebration(yearEnd-1,0).nextCheck()==yearEnd, "midnight is not the end of class");
+        test(overnight.celebration(yearEnd,0).premiere(), "overnight completion");
+        test(excluded.celebration(last-1,0).nextCheck()==last, "only makeup class counts");
+        long opened = last + 4*86_400_000L, deadline=opened+172_800_000L;
+        test(excluded.celebration(opened,0).premiere(), "delayed first actual presentation");
+        test(!excluded.celebration(opened+1,opened).premiere() &&
+                excluded.celebration(opened+1,opened).nextCheck()==deadline, "relaunch keeps deadline");
+        test(excluded.celebration(deadline-1,opened).visible() &&
+                !excluded.celebration(deadline,opened).visible(), "48 hours half-open");
+        test(!excluded.celebration(opened,WeekFinishSchedule.DISMISSED).visible(), "dismissed this semester");
+        course(excluded,3,"09:00",60,3);
+        long makeupEnd=time(CN,"2026-11-19T10:00");
+        test(!excluded.celebration(opened,opened).visible() &&
+                excluded.celebration(opened,opened).nextCheck()==makeupEnd, "adding future class pauses");
+        test(excluded.celebration(makeupEnd,opened).nextCheck()==deadline,"resume without extension");
+        course(excluded,1,"10:00",90,4);
+        test(!excluded.celebration(deadline+86_400_000L,opened).visible(),"later course cannot reset deadline");
+
         ZoneId ny = ZoneId.of("America/New_York");
         long second0130 = java.time.OffsetDateTime.parse("2026-11-01T01:30:00-05:00").toInstant().toEpochMilli();
         WeekFinishSchedule repeated = new WeekFinishSchedule(time(ny,"2026-10-26T00:00"),3,ny);

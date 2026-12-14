@@ -19,7 +19,8 @@ final class CourseDragController {
     private static final ThreadLocal<Object> MENU_COURSE = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> FALLBACK_DRAW = new ThreadLocal<>();
     private static final Map<String, Field> FIELDS = new HashMap<>();
-    private static Method courseX, courseY, nativeLongPress, drawItem;
+    private static Method courseX, courseY, nativeLongPress;
+    private static CourseItemDraw drawItem;
     private static boolean available;
     private static final long HOLD_MS = 500;
 
@@ -34,9 +35,14 @@ final class CourseDragController {
         courseX = Ref.methodOf(table, "computeCourseX", boolean.class, int.class);
         courseY = Ref.methodOf(table, "computeCourseY", boolean.class, int.class);
         nativeLongPress = Ref.methodOf(table, "onLongPress", MotionEvent.class);
-        drawItem = Ref.methodByArity(table, "drawCourse$drawCourseItem", 6);
+        drawItem = CourseItemDraw.resolve(table);
         if (touch == null || hit == null || draw == null || courseX == null || courseY == null
-                || nativeLongPress == null || drawItem == null) return;
+                || nativeLongPress == null || drawItem == null) {
+            Logx.w(CourseAlarmEntry.TAG, "拖动调课接口缺失: item=" + (drawItem != null) + ", touch="
+                    + (touch != null) + ", hit=" + (hit != null) + ", draw=" + (draw != null)
+                    + ", xy=" + (courseX != null && courseY != null) + ", longPress=" + (nativeLongPress != null));
+            return;
+        }
         try {
             for (String name : new String[]{"scrollY", "maxScrollY", "bottomSpace", "contentHeight", "currentWeek", "mCourseList", "showingCourseList",
                     "mTableType", "isShareMode", "isImportMode", "isClickable", "isRtl", "courseCount",
@@ -77,10 +83,10 @@ final class CourseDragController {
             return chain.proceed();
         });
         // On older graphics stacks the same native card is drawn once, above the grid, on a private clone.
-        module.hook(drawItem).setId("course_drag_software_source")
+        module.hook(drawItem.method).setId("course_drag_software_source")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             View view = (View) chain.getArg(0); State state = STATES.get(view);
-            if (state != null && state.dragging && state.source == chain.getArg(4)
+            if (state != null && state.dragging && state.source == chain.getArg(drawItem.courseIndex)
                     && !Boolean.TRUE.equals(FALLBACK_DRAW.get()) && !CourseSurfaceRenderer.hasSurface(view)) return null;
             return chain.proceed();
         });
@@ -501,7 +507,7 @@ final class CourseDragController {
                 if (geometry.rtl) canvas.scale(-1, 1, geometry.width / 2f, geometry.height / 2f);
                 canvas.translate(ghost.left - origin.left, ghost.top - origin.top - number(get(view, "scrollY")));
                 FALLBACK_DRAW.set(true);
-                drawItem.invoke(null, view, week, canvas, Collections.emptyList(), fallbackClone, false);
+                drawItem.drawPreview(view, week, canvas, fallbackClone);
             } catch (Exception error) { Logx.e(CourseAlarmEntry.TAG, "拖动预览绘制", error); }
             finally {
                 FALLBACK_DRAW.remove(); canvas.restoreToCount(save);

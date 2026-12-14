@@ -296,7 +296,7 @@ final class NingGuang {
     static int emptyCellTint(Context c, int original) {
         if (c == null) return original;
         int type = ThemeStore.type(c);
-        if (type == ThemeStore.TYPE_NONE) return original;
+        if (type == ThemeStore.TYPE_NONE && !HostTablePage.celebrating()) return original;
         // 有底图时格子几乎全透（参考 ColorOS 课表：底图直接透上来，只留一圈轮廓光）
         int a = night(c) ? 0x12 : 0x14;
         // 保留宿主底色的色相（浅灰），只换掉不透明度
